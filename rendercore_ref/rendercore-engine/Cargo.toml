@@ -1,0 +1,73 @@
+[package]
+name = "rendercore-engine"
+version.workspace = true
+description = "The develop below the window: the list of stages an edit's develop walks, the walk, and the worker that runs it"
+license = "GPL-3.0-or-later"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+
+[dependencies]
+rendercore-core = { path = "../rendercore-core" }
+rendercore-edit = { path = "../rendercore-edit" }
+rendercore-edit-io = { path = "../rendercore-edit-io" }
+rendercore-ai = { path = "../rendercore-ai" }
+rendercore-lens = { path = "../rendercore-lens" }
+rendercore-gpu = { path = "../rendercore-gpu" }
+rendercore-render = { path = "../rendercore-render" }
+# The thumbnail cache, keyed by the index's content hash, and the
+# sidecar helpers the reduced develop and the masks read.
+rendercore-library = { path = "../rendercore-library" }
+# The camera match's fit, which its runner drives over the export's
+# develop.
+rendercore-match = { path = "../rendercore-match" }
+anyhow.workspace = true
+# The camera match's records, keyed by a hash of the path and the
+# build. The library already brings it.
+blake3.workspace = true
+# A file's modification day in local time, for an export's name when
+# the EXIF has no date. rawler already brings it, clock and all.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# The editor's settings file, under the platform's configuration
+# folder.
+dirs.workspace = true
+bytemuck.workspace = true
+# The render crate's half, feature for feature.
+half = { workspace = true, features = ["bytemuck"] }
+image.workspace = true
+log.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The worker logs as the window did; tracing-log carries it to the
+# window's file.
+tracing.workspace = true
+# The scratch folder of the test helpers, in its canonical form.
+dunce = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The unchecked save beside a frame, a test's alone (`Sidecar::save`).
+rendercore-edit = { path = "../rendercore-edit", features = ["testing"] }
+dunce.workspace = true
+# The made-up brackets the merge's tests write.
+rendercore-core = { path = "../rendercore-core", features = ["testing"] }
+# For a device of our own in the worker's GPU fallback tests.
+pollster.workspace = true
+rendercore-render = { path = "../rendercore-render", features = ["testing"] }
+rendercore-library = { path = "../rendercore-library", features = ["fixtures"] }
+# The off-card record's seam: no test reads the user's store.
+rendercore-ai = { path = "../rendercore-ai", features = ["testing"] }
+# The count of body lookups: the picker's rows look the body up once.
+rendercore-lens = { path = "../rendercore-lens", features = ["testing"] }
+
+[features]
+# The test helpers and the test hooks the window's tests share with
+# these: the worker for a test, the camera picture's reads, the
+# prefetch's quiet. Turned on by rendercore-ui's dev-dependency only.
+testing = ["dep:dunce", "rendercore-render/testing", "rendercore-ai/testing"]
