@@ -65,6 +65,11 @@ if [ -n "$EXIF_BIN" ]; then
     [ -d "$EXIF_DIR/../libexec/lib" ] && rsync -a "$EXIF_DIR/../libexec/lib/" "$RES/ExifTool/lib/"
 fi
 
+if [[ "$*" == *"--no-ai"* ]]; then
+    echo "4/5 Springer AI-modeller & .venv over (--no-ai)..."
+    rm -rf "$RES/models" "$RES/venv"
+    [ -f "$ROOT/apple_scene_taxonomy.json" ] && cp -f "$ROOT/apple_scene_taxonomy.json" "$RES/"
+else
 echo "4/5 Pakker AI-modeller og scene-taxonomy..."
 for SRC_DIR in "$ROOT" "$HOME/ApertureStudio"; do
     if [ -d "$SRC_DIR/models" ] || [ -d "$SRC_DIR/Models" ]; then
@@ -82,6 +87,8 @@ for SRC_DIR in "$ROOT" "$HOME/ApertureStudio"; do
     fi
     cp -f "$SRC_DIR/run_"*.py "$RES/" 2>/dev/null || true
 done
+
+fi
 
 echo "6/6 Pakker Hugin CLI-motor..."
 if [ -d "$ROOT/bin" ]; then
@@ -155,10 +162,11 @@ fi
 codesign --force --deep --sign - "$OUT_APP"
 ln -s /Applications "$STAGING/Applications"
 
-DMG_OUT="$HOME/Desktop/PhotoCommander_Installer.dmg"
+APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/App/Info.plist" 2>/dev/null || echo "1.01")
+DMG_OUT="$HOME/Desktop/PhotoCommander_${APP_VER}.dmg"
 rm -f "$DMG_OUT"
 hdiutil create -volname "Photo Commander" -srcfolder "$STAGING" -ov -format UDZO "$DMG_OUT"
-ZIP_OUT="$HOME/Desktop/PhotoCommander.zip"
+ZIP_OUT="$HOME/Desktop/PhotoCommander_${APP_VER}.zip"
 rm -f "$ZIP_OUT"
 ditto -c -k --sequesterRsrc --keepParent "$OUT_APP" "$ZIP_OUT"
 rm -rf "$STAGING"
