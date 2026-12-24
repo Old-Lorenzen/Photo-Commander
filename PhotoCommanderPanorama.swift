@@ -4,7 +4,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import AppKit
 
-enum PanoramaEngine: String, CaseIterable, Identifiable { case opencv = "OpenCV", hugin = "Hugin Pro"; var id: String { rawValue } }
+enum PanoramaEngine: String, CaseIterable, Identifiable { case opencv = "OpenCV", hugin = "Pano Pro"; var id: String { rawValue } }
 enum PanoramaSaveFormat: String, CaseIterable, Identifiable { case jpg = "JPG", tiff = "TIFF", png = "PNG"; var id: String { rawValue } }
 enum PanoramaDirection: String, CaseIterable, Identifiable { case auto = "Auto Detect", leftToRight = "Left → Right", rightToLeft = "Right → Left"; var id: String { rawValue } }
 
