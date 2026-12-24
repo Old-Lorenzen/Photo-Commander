@@ -1,0 +1,148 @@
+import SwiftUI
+import MetalKit
+import CoreImage
+
+final class MetalLiveRenderer: NSObject, MTKViewDelegate {
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let ciContext: CIContext
+    private let lock = NSLock()
+    private var currentCIImage: CIImage?
+    private var originalCIImage: CIImage?
+    var showBefore: Bool = false
+    private var isEDR: Bool = false
+    private var drawingInEDRSpace: Bool?
+    weak var mtkView: MTKView?
+
+    init?(sharedContext: CIContext) {
+        guard let dev = SharedMetalContext.device,
+              let queue = SharedMetalContext.queue else { return nil }
+        self.device = dev
+        self.commandQueue = queue
+        self.ciContext = sharedContext
+        super.init()
+    }
+
+    func update(image: CIImage?, original: CIImage? = nil, edr: Bool) {
+        lock.lock()
+        if let image { currentCIImage = image }
+        if let original { originalCIImage = original }
+        isEDR = edr
+        lock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let view = self?.mtkView else { return }
+            view.needsDisplay = true
+            view.draw()
+        }
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        view.draw()
+    }
+
+    func draw(in view: MTKView) {
+        lock.lock()
+        let img = showBefore ? (originalCIImage ?? currentCIImage) : currentCIImage
+        let edr = isEDR
+        lock.unlock()
+
+        guard let img = img,
+              let drawable = view.currentDrawable,
+              let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+
+        let dSize = view.drawableSize
+        guard dSize.width > 1, dSize.height > 1 else { return }
+
+        let srcExt = img.extent
+        guard srcExt.width > 1, srcExt.height > 1, !srcExt.isInfinite else { return }
+
+        let scale = min(dSize.width / srcExt.width, dSize.height / srcExt.height)
+        let scaledW = srcExt.width * scale
+        let scaledH = srcExt.height * scale
+        let offsetX = (dSize.width - scaledW) * 0.5
+        let offsetY = (dSize.height - scaledH) * 0.5
+
+        let normalized = img
+            .transformed(by: CGAffineTransform(translationX: -srcExt.origin.x, y: -srcExt.origin.y))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .transformed(by: CGAffineTransform(translationX: offsetX, y: offsetY))
+
+        let bounds = CGRect(origin: .zero, size: dSize)
+        let cs = edr
+            ? (CGColorSpace(name: CGColorSpace.extendedLinearSRGB) ?? CGColorSpaceCreateDeviceRGB())
+            : (CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB())
+
+        // Tell the compositor what the drawable's pixels actually are. Without this the
+        // layer keeps its default space while Core Image writes linear (EDR) values,
+        // which shows the preview washed-out compared with the same photo in Photos.
+        if let layer = view.layer as? CAMetalLayer {
+            if drawingInEDRSpace != edr || layer.colorspace == nil {
+                layer.colorspace = cs
+                drawingInEDRSpace = edr
+            }
+        }
+
+        let dest = CIRenderDestination(
+            width: Int(dSize.width),
+            height: Int(dSize.height),
+            pixelFormat: view.colorPixelFormat,
+            commandBuffer: cmdBuf,
+            mtlTextureProvider: { () -> MTLTexture in
+                return drawable.texture
+            }
+        )
+        dest.colorSpace = cs
+        dest.isFlipped = true
+
+        _ = try? ciContext.startTask(toRender: normalized, from: bounds, to: dest, at: .zero)
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+}
+
+struct MetalLivePreviewView: NSViewRepresentable {
+    let store: LibraryStore
+    let fallbackImage: NSImage
+    var showBefore: Bool = false
+
+    func makeNSView(context: Context) -> MTKView {
+        let mtk = MTKView()
+        if let renderer = store.metalRenderer {
+            mtk.device = renderer.device
+            mtk.delegate = renderer
+            renderer.mtkView = mtk
+        }
+        mtk.framebufferOnly = false
+        mtk.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        // The renderer pushes frames itself via `mtkView.draw()`; a paused view with
+        // enableSetNeedsDisplay = false is not guaranteed to honour that, so the canvas could sit
+        // on an old frame and only catch up on the next unrelated redraw. That is the "the display
+        // updates slowly" symptom. Keep the view paused (no display link) but let it draw on demand.
+        mtk.isPaused = true
+        mtk.enableSetNeedsDisplay = true
+        mtk.colorPixelFormat = .rgba16Float
+        if let layer = mtk.layer as? CAMetalLayer {
+            layer.wantsExtendedDynamicRangeContent = true
+            layer.presentsWithTransaction = false
+            layer.displaySyncEnabled = true
+            layer.isOpaque = false
+            layer.backgroundColor = NSColor.clear.cgColor
+        }
+        return mtk
+    }
+
+    func updateNSView(_ nsView: MTKView, context: Context) {
+        if let renderer = store.metalRenderer {
+            renderer.mtkView = nsView
+            renderer.showBefore = showBefore
+            if let px = store.proxyCIImage {
+                if store.recipe == EditRecipe() {
+                    renderer.update(image: px, original: px, edr: SceneReferredProcessor.isEnabled)
+                }
+            } else if let cg = fallbackImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                let ci = CIImage(cgImage: cg)
+                renderer.update(image: ci, original: ci, edr: false)
+            }
+        }
+    }
+}

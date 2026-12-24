@@ -1,0 +1,314 @@
+import Foundation
+import Photos
+import AppKit
+import CoreImage
+import ImageIO
+import SQLite3
+
+enum ApplePhotosKeywordReader {
+    static func photosDatabaseURL() -> URL? {
+        let primary = URL(fileURLWithPath: "/Volumes/Master Foto Drive/Lorenzens Fotobibliotek.photoslibrary/database/Photos.sqlite")
+        if FileManager.default.fileExists(atPath: primary.path) { return primary }
+        if let vols = try? FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: "/Volumes"), includingPropertiesForKeys: nil) {
+            for v in vols {
+                if let items = try? FileManager.default.contentsOfDirectory(at: v, includingPropertiesForKeys: nil) {
+                    if let lib = items.first(where: { $0.pathExtension == "photoslibrary" }) {
+                        let db = lib.appendingPathComponent("database/Photos.sqlite")
+                        if FileManager.default.fileExists(atPath: db.path) { return db }
+                    }
+                }
+            }
+        }
+        let homeLib = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Pictures/Photos Library.photoslibrary/database/Photos.sqlite")
+        return FileManager.default.fileExists(atPath: homeLib.path) ? homeLib : nil
+    }
+
+    static func fetchAllAppleKeywords() -> [String] {
+        guard let dbURL = photosDatabaseURL() else { return [] }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2("file:" + dbURL.path + "?mode=ro&immutable=1", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }; return []
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        var out: [String] = []
+        if sqlite3_prepare_v2(db, "SELECT DISTINCT ZTITLE FROM ZKEYWORD WHERE ZTITLE IS NOT NULL AND TRIM(ZTITLE) != '' ORDER BY ZTITLE COLLATE NOCASE ASC", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(stmt, 0) { out.append(String(cString: cStr)) }
+            }
+        }
+        sqlite3_finalize(stmt)
+        return out
+    }
+
+
+    static func findAlbumAssetJoinTable(db: OpaquePointer?) -> (table: String, albumCol: String, assetCol: String)? {
+        var stmt: OpaquePointer?
+        var tables: [String] = []
+        if sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'Z_[0-9]*ASSETS'", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let c = sqlite3_column_text(stmt, 0) {
+                    tables.append(String(cString: c))
+                }
+            }
+        }
+        sqlite3_finalize(stmt)
+        for tbl in tables {
+            let num = tbl.dropFirst(2).replacingOccurrences(of: "ASSETS", with: "")
+            guard !num.isEmpty, Int(num) != nil else { continue }
+            var infoStmt: OpaquePointer?
+            var cols: [String] = []
+            if sqlite3_prepare_v2(db, "PRAGMA table_info(\(tbl))", -1, &infoStmt, nil) == SQLITE_OK {
+                while sqlite3_step(infoStmt) == SQLITE_ROW {
+                    if let c = sqlite3_column_text(infoStmt, 1) {
+                        cols.append(String(cString: c))
+                    }
+                }
+            }
+            sqlite3_finalize(infoStmt)
+            // Z_34ASSETS carries Z_34ALBUMS, Z_3ASSETS and Z_FOK_3ASSETS. Taking the first
+            // "ASSETS" column picked Z_FOK_3ASSETS on some tables and the table-name column on
+            // others, so the query failed to prepare. Only accept Z_<digits>ASSETS.
+            let assetCandidates = cols.filter { c in
+                guard c.hasPrefix("Z_"), c.hasSuffix("ASSETS") else { return false }
+                let mid = c.dropFirst(2).dropLast(6)
+                return !mid.isEmpty && mid.allSatisfy { $0.isNumber }
+            }
+            if let albumCol = cols.first(where: { $0.hasSuffix("ALBUMS") }),
+               let assetCol = assetCandidates.first {
+                return (tbl, albumCol, assetCol)
+            }
+        }
+        return nil
+    }
+
+    static func assetUUIDsInAnyAlbum() -> Set<String>? {
+        guard let dbURL = photosDatabaseURL() else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2("file:" + dbURL.path + "?mode=ro&immutable=1", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }; return nil
+        }
+        defer { sqlite3_close(db) }
+        guard let join = findAlbumAssetJoinTable(db: db) else { return nil }
+        var uuids: Set<String> = []
+        var stmt: OpaquePointer?
+        let q = "SELECT DISTINCT a.ZUUID FROM ZASSET a JOIN \(join.table) j ON j.\(join.assetCol) = a.Z_PK JOIN ZGENERICALBUM al ON al.Z_PK = j.\(join.albumCol) WHERE al.ZKIND IN (2, 1510) AND al.ZTRASHEDSTATE = 0 AND a.ZUUID IS NOT NULL"
+        if sqlite3_prepare_v2(db, q, -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(stmt, 0) { uuids.insert(String(cString: cStr).uppercased()) }
+            }
+            sqlite3_finalize(stmt)
+            return uuids
+        } else if stmt != nil {
+            sqlite3_finalize(stmt)
+        }
+        return nil
+    }
+
+    static func assetsNotInAnyAlbumIDs() -> [String]? {
+        guard let dbURL = photosDatabaseURL() else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2("file:" + dbURL.path + "?mode=ro&immutable=1", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }; return nil
+        }
+        defer { sqlite3_close(db) }
+        guard let join = findAlbumAssetJoinTable(db: db) else { return nil }
+        let sql = "SELECT ZUUID FROM ZASSET WHERE ZTRASHEDSTATE = 0 AND ZHIDDEN = 0 AND ZUUID IS NOT NULL AND Z_PK NOT IN (SELECT j.\(join.assetCol) FROM \(join.table) j JOIN ZGENERICALBUM g ON g.Z_PK = j.\(join.albumCol) WHERE g.ZKIND IN (2, 1510) AND g.ZTRASHEDSTATE = 0)"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            if stmt != nil { sqlite3_finalize(stmt) }; return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { out.append(String(cString: c) + "/L0/001") }
+        }
+        return out
+    }
+
+    static func matchingAssetUUIDs(forKeyword keyword: String) -> Set<String> {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kw.isEmpty, let dbURL = photosDatabaseURL() else { return [] }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2("file:" + dbURL.path + "?mode=ro&immutable=1", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }; return []
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        var uuids: Set<String> = []
+        let sql = """
+        SELECT DISTINCT a.ZUUID FROM ZASSET a
+        JOIN ZADDITIONALASSETATTRIBUTES attr ON attr.ZASSET = a.Z_PK
+        JOIN Z_1KEYWORDS j ON j.Z_1ASSETATTRIBUTES = attr.Z_PK
+        JOIN ZKEYWORD k ON k.Z_PK = j.Z_53KEYWORDS
+        WHERE LOWER(TRIM(k.ZTITLE)) = LOWER(?) AND a.ZUUID IS NOT NULL
+        """
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (kw as NSString).utf8String, -1, nil)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let cStr = sqlite3_column_text(stmt, 0) { uuids.insert(String(cString: cStr).uppercased()) }
+            }
+        }
+        sqlite3_finalize(stmt)
+        return uuids
+    }
+}
+
+final class LivePhotoLibraryObserver: NSObject, PHPhotoLibraryChangeObserver {
+    weak var store: LibraryStore?
+    private var debounceTask: Task<Void, Never>?
+
+    init(store: LibraryStore) {
+        self.store = store
+        super.init()
+        PHPhotoLibrary.shared().register(self)
+    }
+
+    deinit {
+        PHPhotoLibrary.shared().unregisterChangeObserver(self)
+    }
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        LibraryStore.cachedInAnyAlbumIDs = nil
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled, let st = self.store, !st.isSaving else { return }
+            if st.selectedAsset == nil {
+                st.loadAssets()
+            }
+        }
+    }
+}
+
+extension LibraryStore {
+    nonisolated func extractPortraitDisparity(from url: URL) -> CIImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let auxTypes = [kCGImageAuxiliaryDataTypeDisparity, kCGImageAuxiliaryDataTypeDepth]
+        for t in auxTypes {
+            if let info = CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, t) as? [AnyHashable: Any],
+               let aux = try? AVDepthData(fromDictionaryRepresentation: info) {
+                let converted = aux.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32)
+                return CIImage(cvPixelBuffer: converted.depthDataMap)
+            }
+        }
+        return nil
+    }
+
+    func shareSelectedAssets() {
+        let targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        let list = targets.isEmpty ? (selectedAsset != nil ? [selectedAsset!] : []) : targets
+        guard !list.isEmpty else { return }
+        statusText = "Preparing \(list.count) photo(s) to share..."
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ApertureShare_\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let opts = PHImageRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        opts.deliveryMode = .highQualityFormat
+        let group = DispatchGroup()
+        var urls: [URL] = []
+        for (idx, a) in list.enumerated() {
+            group.enter()
+            PHImageManager.default().requestImageDataAndOrientation(for: a, options: opts) { data, _, _, _ in
+                if let data {
+                    let rawName = (a.value(forKey: "filename") as? String) ?? "Photo_\(idx + 1).jpg"
+                    let dst = tmpDir.appendingPathComponent(rawName)
+                    try? data.write(to: dst)
+                    urls.append(dst)
+                }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            guard !urls.isEmpty, let win = NSApp.keyWindow ?? NSApp.mainWindow, let view = win.contentView else { return }
+            let picker = NSSharingServicePicker(items: urls)
+            picker.show(relativeTo: NSRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1), of: view, preferredEdge: .minY)
+            self.statusText = "Ready to share \(urls.count) photo(s)"
+        }
+    }
+}
+
+extension LibraryStore {
+    func exportUnmodifiedOriginals() {
+        let targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        let list = targets.isEmpty ? (selectedAsset != nil ? [selectedAsset!] : []) : targets
+        guard !list.isEmpty else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Export Originals"
+        guard panel.runModal() == .OK, let destDir = panel.url else { return }
+        statusText = "Exporting \(list.count) original(s)..."
+        let opts = PHAssetResourceRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        Task.detached {
+            var okCount = 0
+            for a in list {
+                let resources = PHAssetResource.assetResources(for: a)
+                if let res = resources.first(where: { $0.type == .photo || $0.type == .video || $0.type == .fullSizePhoto }) ?? resources.first {
+                    let dst = destDir.appendingPathComponent(res.originalFilename)
+                    try? FileManager.default.removeItem(at: dst)
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        PHAssetResourceManager.default().writeData(for: res, toFile: dst, options: opts) { err in
+                            if err == nil { okCount += 1 }
+                            cont.resume()
+                        }
+                    }
+                }
+            }
+            await MainActor.run { self.statusText = "Exported \(okCount) original(s) to \(destDir.lastPathComponent)" }
+        }
+    }
+}
+
+extension LibraryStore {
+    private func resolvedTargetAssets() -> [PHAsset] {
+        let targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        return targets.isEmpty ? (selectedAsset != nil ? [selectedAsset!] : []) : targets
+    }
+
+
+    func toggleHiddenInApplePhotos() {
+        let list = resolvedTargetAssets()
+        guard let first = list.first else { return }
+        let hide = !first.isHidden
+        PHPhotoLibrary.shared().performChanges({
+            for a in list { PHAssetChangeRequest(for: a).isHidden = hide }
+        }) { ok, _ in
+            Task { @MainActor in
+                if ok {
+                    self.loadAssets()
+                    self.statusText = hide ? "Hidden \(list.count) photo(s)" : "Unhidden \(list.count) photo(s)"
+                }
+            }
+        }
+    }
+
+    func revertSelectedToOriginalInApplePhotos() {
+        let list = resolvedTargetAssets()
+        guard !list.isEmpty else { return }
+        PHPhotoLibrary.shared().performChanges({
+            for a in list { PHAssetChangeRequest(for: a).revertAssetContentToOriginal() }
+        }) { ok, _ in
+            Task { @MainActor in
+                if ok {
+                    for a in list {
+                        let safeID = a.localIdentifier.replacingOccurrences(of: "/", with: "_")
+                        let scURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("ApertureStudio/Sidecars/\(safeID).json")
+                        try? FileManager.default.removeItem(at: scURL)
+                        GridThumbCache.shared.removeObject(forKey: a.localIdentifier as NSString)
+                        try? FileManager.default.removeItem(at: GridThumbCache.diskURL(a.localIdentifier))
+                    }
+                    Self.cachedSidecarIndex = nil
+                    self.loadAssets()
+                    self.statusText = "Reverted \(list.count) photo(s) to original"
+                }
+            }
+        }
+    }
+
+    func deleteSelectedInApplePhotos() {
+        deleteSelectedAssets()
+    }
+}

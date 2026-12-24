@@ -1,0 +1,3441 @@
+enum SharedMetalContext {
+    static let device: MTLDevice? = MTLCreateSystemDefaultDevice()
+    static let queue: MTLCommandQueue? = device?.makeCommandQueue()
+}
+
+import CoreLocation
+import UniformTypeIdentifiers
+import Metal
+import SwiftUI
+import Photos
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import Vision
+@preconcurrency import AVFoundation
+
+@MainActor
+
+struct VisualLookUpResult: Identifiable, Equatable {
+    let id = UUID()
+    let title: String
+    let category: String
+    let sfSymbol: String
+    let confidence: Double
+}
+
+class LibraryStore: ObservableObject {
+    @Published nonisolated(unsafe) var selectedColorSliceIndex: Int = 0
+    static var systemLibraryDisplayName: String {
+        let fm = FileManager.default
+        if let sysPath = UserDefaults(suiteName: "com.apple.photolibraryd")?.string(forKey: "SystemLibraryPath") {
+            let u = URL(fileURLWithPath: sysPath)
+            if fm.fileExists(atPath: u.appendingPathComponent("database/Photos.sqlite").path) {
+                return u.deletingPathExtension().lastPathComponent
+            }
+        }
+        var libs: [URL] = []
+        let pics = fm.homeDirectoryForCurrentUser.appendingPathComponent("Pictures")
+        if let items = try? fm.contentsOfDirectory(at: pics, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            libs.append(contentsOf: items.filter { $0.pathExtension.lowercased() == "photoslibrary" })
+        }
+        if let vols = try? fm.contentsOfDirectory(at: URL(fileURLWithPath: "/Volumes"), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for v in vols {
+                if let items = try? fm.contentsOfDirectory(at: v, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                    libs.append(contentsOf: items.filter { $0.pathExtension.lowercased() == "photoslibrary" })
+                }
+            }
+        }
+        return libs.first(where: { fm.fileExists(atPath: $0.appendingPathComponent("database/Photos.sqlite").path) })?.deletingPathExtension().lastPathComponent ?? "System Photo Library"
+    }
+    var draggingAssetIDs: [String] = []
+    var draggingSidebarID: String? = nil
+    static weak var shared: LibraryStore?
+    @Published var albumTree: [SidebarNode] = []
+    @Published var flatAlbumTree: [SidebarNode] = []
+    @Published var smartAlbums: [SidebarNode] = []
+    @Published var selectedAlbumID: String = UserDefaults.standard.string(forKey: "lastSelectedAlbumID") ?? "ALL_PHOTOS" {
+        didSet { UserDefaults.standard.set(selectedAlbumID, forKey: "lastSelectedAlbumID") }
+    }
+    @Published var assets: [PHAsset] = []
+    @Published var selectedAsset: PHAsset?
+    @Published var selectedAssetIDs: Set<String> = []
+    @Published var isAllSelected: Bool = false
+    @Published var currentVersions: [PhotoVersion] = []
+    @Published var currentVersionID: UUID? = nil
+    @Published var assetRevision: [String: Int] = [:]
+    @Published var previewImage: NSImage?
+    @Published var visualLookUpResults: [VisualLookUpResult] = []
+    @Published var isAnalyzingVisualLookUp: Bool = false
+    @Published var selectedLookUpTitle: String = ""
+    @Published var selectedLookUpSummary: String = ""
+    @Published var selectedLookUpURL: URL? = nil
+    @Published var selectedLookUpThumbURL: URL? = nil
+    @Published var isLoadingLookUpInfo: Bool = false
+    var onLiveCGImage: ((CGImage?) -> Void)? = nil
+    @Published var editedThumbnails: [String: NSImage] = [:]
+    @Published var videoPlayer: AVPlayer?
+    @Published var videoDuration: Double = 0.0
+    private var currentVideoAVAsset: AVAsset?
+    private var currentVideoRecipeBox = VideoRecipeBox()
+    @Published var originalImage: NSImage?
+    @Published var histogramImage: NSImage?
+    @Published var exifInfo = ExifInfo()
+    @Published var visualLookupTags: [(label: String, icon: String, confidence: Int)] = []
+    @Published var visualLookupText: String = ""
+    var versionPersistTask: Task<Void, Never>?
+    @Published var recipe = EditRecipe() {
+        didSet { if !isLoadingAsset { scheduleVersionPersist(); scheduleSidecarSave() } }
+    }
+    @Published var liftedRecipe: EditRecipe?
+    @Published var statusText = "Ready"
+    @Published var lastRenderMs: Double = 0.0
+    @Published var liveDragFPS: Int = 120
+    @Published var perfCoachTip: String = "Metal 16-bit EDR pipeline optimal ✓"
+    @Published var lensProfileText = "No Lens Detected"
+    @Published var isSaving = false
+    @Published var isStitching = false
+    @Published var showPanoramaSheet = false
+    @Published var showFocusStackSheet = false
+    @Published var focusStackAssets: [PHAsset] = []
+    @Published var hasPortraitDepth: Bool = false
+    nonisolated(unsafe) var portraitDisparityCI: CIImage? = nil
+    private var liveObserver: LivePhotoLibraryObserver? = nil
+    @Published var photoStacks: [PhotoStack] = []
+    var stackByMemberID: [String: PhotoStack] = [:]
+    @Published var panoramaAssets: [PHAsset] = []
+    @Published var sortAscending: Bool = (UserDefaults.standard.object(forKey: "photoSortAscending") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(sortAscending, forKey: "photoSortAscending") }
+    }
+    @Published var sortCriterion: Int = UserDefaults.standard.integer(forKey: "photoSortCriterion") {
+        didSet { UserDefaults.standard.set(sortCriterion, forKey: "photoSortCriterion") }
+    }
+    @Published var albumSortMode: Int = UserDefaults.standard.integer(forKey: "albumSortMode") { didSet { UserDefaults.standard.set(albumSortMode, forKey: "albumSortMode"); loadAlbums() } } // 0=Capture Date, 1=Added Date, 2=File Name
+    @Published var autoSaveEnabled = true
+    @Published var isPickingWhiteBalance = false
+    @Published var isPickingHSLColor = false
+    @Published var selectedHSLChannel: Int = 0
+    @Published var wbPinPoint: CGPoint? = nil
+    @Published var selectedMaskID: UUID? = nil
+    @Published var showMaskOverlay: Bool = false
+    @Published var rawForgeProgress: Double? = nil
+    var activeExternalProcess: Process? = nil
+    var isExternalTaskCancelled: Bool = false
+
+    func cancelActiveExternalProcess() {
+        isExternalTaskCancelled = true
+        if let p = activeExternalProcess, p.isRunning { p.terminate() }
+        activeExternalProcess = nil
+        rawForgeProgress = nil
+        rawForgeLabel = ""
+        statusText = "Cancelled"
+    }
+    @Published var dustProgress: Double? = nil
+    @Published var exportProgress: Double? = nil
+    @Published var dustLabel: String = ""
+    @Published nonisolated(unsafe) var showHighlightClipping: Bool = false
+    @Published nonisolated(unsafe) var showShadowClipping: Bool = false
+    @Published nonisolated(unsafe) var superResScale: Int = 1
+    @Published var showSplitBeforeAfter: Bool = false
+    @Published var splitRatio: Double = 0.5
+    @Published nonisolated(unsafe) var showFocusMask: Bool = false
+    @Published nonisolated(unsafe) var showColorRangeMask: Bool = false
+    @Published var isPickingTargetColor = false
+    @Published var customCanvasPicker: ActiveCanvasPicker = .none
+    @Published var wbPickerMode: Int = 0
+    @Published nonisolated(unsafe) var isRenderingExport: Bool = false
+    @Published var assetRatingsCache: [String: Int] = (UserDefaults.standard.dictionary(forKey: "assetRatingsCache") as? [String: Int]) ?? [:]
+    @Published var favoriteOverrides: [String: Bool] = [:]
+    func isAssetFavorite(_ asset: PHAsset) -> Bool { favoriteOverrides[asset.localIdentifier] ?? asset.isFavorite }
+    @Published var rawForgeLabel: String = ""
+    var rawForgeOverrides: [String: URL] = [:]
+    var optimisticallyRemovedIDs: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "optimisticallyRemovedIDs") ?? [])
+    nonisolated(unsafe) static var cachedInAnyAlbumIDs: Set<String>? = nil
+    nonisolated(unsafe) static var cachedSidecarIndex: [String: (rating: Int, hasSidecar: Bool)]? = nil
+    nonisolated(unsafe) var cachedSubjectMask: CIImage?
+    nonisolated(unsafe) var cachedSubjectMaskKey: String = "" 
+    @Published var activeBrushTool: Int = 0 // 0 = None, 1 = Spot Heal, 2 = Adjustment Brush
+    @Published var selectedBrushEffect: BrushEffect = .dodge
+    @Published var brushRadius: Double = 0.04
+    @Published var brushStrength: Double = 0.5
+    @Published var dustSensitivity: Double = 0.65
+
+    private var collectionsByID: [String: PHAssetCollection] = [:]
+    var baseCIImage: CIImage?
+    var proxyCIImage: CIImage?
+    private var sidecarCache: [String: EditRecipe] = [:]
+    private var rawForgeMapLoaded = false
+    private let cachingImgMgr = PHCachingImageManager()
+    var cachedRawCI: CIImage?
+    var lastRawKey: String = ""
+    private var cachedHeavyCI: CIImage?
+    var lastHeavyKey: String = ""
+    private var histTask: Task<Void, Never>?
+    private var isRenderingFrame = false
+    private var activeAssetToken = UUID()
+    private var assetsLoadToken = UUID()
+    private var needsAnotherRender = false
+    var currentMasterURL: URL?
+    let ciContext: CIContext = {
+        let opts: [CIContextOption: Any] = [
+            .useSoftwareRenderer: false,
+            .workingFormat: CIFormat.RGBAh,
+            .cacheIntermediates: true,
+            .allowLowPower: false
+        ]
+        if let dev = SharedMetalContext.device, let queue = SharedMetalContext.queue {
+            return CIContext(mtlCommandQueue: queue, options: opts)
+        }
+        return CIContext(options: opts)
+    }()
+    private let renderQueue = DispatchQueue(label: "com.local.ApertureStudio.render", qos: .userInteractive)
+    private var isRendering = false
+    private var lastInteractiveRenderTime: CFTimeInterval = 0
+    private var needsRender = false
+    private var autoSaveTask: Task<Void, Never>?
+    private var sidecarSaveTask: Task<Void, Never>?
+    private var pendingInteractive = false
+    nonisolated(unsafe) private var strokeMaskCache = NSCache<NSString, CIImage>()
+    nonisolated(unsafe) var cleanUpCache: [String: CIImage] = [:]
+    nonisolated(unsafe) var cleanUpInFlight: Set<String> = []
+    nonisolated(unsafe) var spotHealCache: [String: CIImage] = [:]
+    nonisolated(unsafe) private var lamaProcess: Process?
+    nonisolated(unsafe) private var lamaStdin: FileHandle?
+    nonisolated(unsafe) private var lamaStdout: FileHandle?
+    private let lamaWorkerLock = NSLock()
+    nonisolated(unsafe) var isDraggingBrush: Bool = false
+    private var isLoadingAsset = false
+
+    func requestAccess() {
+        LibraryStore.shared = self
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.lamaProcess?.terminate()
+            self?.lamaProcess = nil
+        }
+        let loaded = loadPhotoStacks(); self.photoStacks = loaded; rebuildStackIndex(loaded)
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+            Task { @MainActor in
+                if status == .authorized || status == .limited {
+                    if self.liveObserver == nil { self.liveObserver = LivePhotoLibraryObserver(store: self) }
+                    self.loadAlbums(); self.loadAssets()
+                }
+            }
+        }
+    }
+
+    func loadAlbums() {
+        LibraryStore.cachedInAnyAlbumIDs = nil
+        var smarts: [SidebarNode] = [
+            SidebarNode(id: "SMART_NOT_IN_ALBUM", title: "Not in Any Album", icon: "tray", isFolder: false, children: nil)
+        ]
+        let allCustom = loadCustomSmartAlbums()
+        for c in allCustom where c.parentFolderID == nil {
+            let low = c.title.lowercased()
+            let smartIcon: String
+            if low.contains("pano") {
+                smartIcon = "pano"
+            } else if c.criterion == .geotagged || c.criterion == .missingGPS || low.contains("gps") || low.contains("lokation") {
+                smartIcon = "map"
+            } else if low.contains("video") {
+                smartIcon = "video"
+            } else if low.contains("raw") {
+                smartIcon = "r.square"
+            } else {
+                smartIcon = "sparkles.square.filled.on.square"
+            }
+            smarts.append(SidebarNode(id: c.id, title: c.title, icon: smartIcon, isFolder: false, children: nil))
+        }
+        self.smartAlbums = smarts
+
+        let mode = self.albumSortMode
+        let latestOpts = PHFetchOptions()
+        latestOpts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        latestOpts.fetchLimit = 1
+
+        func buildTree(from list: PHFetchResult<PHCollection>) -> [SidebarNode] {
+            var nodes: [SidebarNode] = []
+            list.enumerateObjects { col, _, _ in
+                if let album = col as? PHAssetCollection {
+                    let aDate = album.endDate ?? album.startDate ?? .distantPast
+                    nodes.append(SidebarNode(id: album.localIdentifier, title: album.localizedTitle ?? "Album", icon: "rectangle.stack", isFolder: false, sortDate: aDate, children: nil))
+                } else if let folder = col as? PHCollectionList {
+                    let kids = buildTree(from: PHCollection.fetchCollections(in: folder, options: nil))
+                    let fDate = kids.map(\.sortDate).max() ?? .distantPast
+                    nodes.append(SidebarNode(id: folder.localIdentifier, title: folder.localizedTitle ?? "Folder", icon: "folder.fill", isFolder: true, sortDate: fDate, children: kids))
+                }
+            }
+            return nodes
+        }
+
+        func attachCustomSmarts(_ nodes: [SidebarNode]) -> [SidebarNode] {
+            return nodes.map { var n = $0
+                if n.isFolder {
+                    var kids = n.children.map { attachCustomSmarts($0) } ?? []
+                    let nested = allCustom.filter { $0.parentFolderID == n.id }.map {
+                        SidebarNode(id: $0.id, title: $0.title, icon: "gearshape.2.fill", isFolder: false, sortDate: Date(), children: nil)
+                    }
+                    kids.append(contentsOf: nested)
+                    n.children = kids
+                }
+                return n
+            }
+        }
+
+        func sortNodes(_ list: [SidebarNode]) -> [SidebarNode] {
+            let sortedKids = list.map { var n = $0; if let k = n.children { n.children = sortNodes(k) }; return n }
+            if mode == 0 { return sortedKids }
+            return sortedKids.sorted { a, b in
+                if a.isFolder != b.isFolder { return a.isFolder && !b.isFolder }
+                switch mode {
+                case 1: return a.title.localizedStandardCompare(b.title) == .orderedAscending
+                case 2: return a.sortDate > b.sortDate
+                case 3: return a.sortDate < b.sortDate
+                default: return false
+                }
+            }
+        }
+
+        let rawTree = buildTree(from: PHCollectionList.fetchTopLevelUserCollections(with: nil))
+        let enrichedTree = sortNodes(attachCustomSmarts(rawTree))
+        self.albumTree = enrichedTree
+
+        var flat: [SidebarNode] = []
+        func flatten(_ nodes: [SidebarNode], d: Int) {
+            for var n in nodes {
+                n.depth = d
+                flat.append(n)
+                if let kids = n.children { flatten(kids, d: d + 1) }
+            }
+        }
+        flatten(enrichedTree, d: 0)
+        self.flatAlbumTree = flat
+    }
+
+    func loadAssets() {
+        let loadTok = UUID()
+        self.assetsLoadToken = loadTok
+        let albumID = selectedAlbumID
+        let asc = sortAscending
+        let crit = sortCriterion
+        let customRules = loadCustomSmartAlbums()
+        let suppressedIDs = optimisticallyRemovedIDs
+
+        Task.detached(priority: .userInitiated) {
+            guard await MainActor.run(body: { self.assetsLoadToken == loadTok }) else { return }
+            let opts = PHFetchOptions()
+            if crit == 1 {
+                opts.sortDescriptors = [NSSortDescriptor(key: "modificationDate", ascending: asc)]
+            } else {
+                opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: asc)]
+            }
+
+            var loaded: [PHAsset] = []
+            if albumID == "SMART_NOT_IN_ALBUM" {
+                if let sqlIDs = ApplePhotosKeywordReader.assetsNotInAnyAlbumIDs() {
+                    let filteredIDs = sqlIDs.filter { !suppressedIDs.contains($0) }
+                    PHAsset.fetchAssets(withLocalIdentifiers: filteredIDs, options: opts).enumerateObjects { a, _, _ in loaded.append(a) }
+                } else if let cached = LibraryStore.cachedInAnyAlbumIDs { PHAsset.fetchAssets(with: opts).enumerateObjects { a, _, _ in if !cached.contains(a.localIdentifier) && !suppressedIDs.contains(a.localIdentifier) { loaded.append(a) } } } else {
+                var inAnyAlbumIDs: Set<String> = []
+                let allUserAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+                allUserAlbums.enumerateObjects { col, _, _ in
+                    PHAsset.fetchAssets(in: col, options: nil).enumerateObjects { item, _, _ in
+                        inAnyAlbumIDs.insert(item.localIdentifier)
+                    }
+                }
+                if allUserAlbums.count > 0 { LibraryStore.cachedInAnyAlbumIDs = inAnyAlbumIDs }
+                PHAsset.fetchAssets(with: opts).enumerateObjects { a, _, _ in
+                    if !inAnyAlbumIDs.contains(a.localIdentifier) && !suppressedIDs.contains(a.localIdentifier) { loaded.append(a) }
+                }
+                }
+            } else if albumID.hasPrefix("SMART_"), let rule = customRules.first(where: { $0.id == albumID }) {
+                let all = PHAsset.fetchAssets(with: opts)
+                let cal = Calendar.current
+                let now = Date()
+                let cut7 = cal.date(byAdding: .day, value: -7, to: now) ?? now
+                let cut30 = cal.date(byAdding: .day, value: -30, to: now) ?? now
+                let curYear = cal.component(.year, from: now)
+                let curMonth = cal.component(.month, from: now)
+                let curDay = cal.component(.day, from: now)
+                let rawExts = ["nef", "dng", "arw", "cr2", "cr3", "raf", "orf", "rw2", "pef"]
+                let kwUUIDs: Set<String> = (rule.criterion == .appleKeyword)
+                    ? ApplePhotosKeywordReader.matchingAssetUUIDs(forKeyword: rule.keyword ?? rule.title)
+                    : []
+                var inAnyAlbumIDs: Set<String> = []
+                var notInAlbumSQL: Set<String>? = nil
+                if rule.criterion == .notInAnyAlbum {
+                    if let sqlIDs = ApplePhotosKeywordReader.assetsNotInAnyAlbumIDs() {
+                        notInAlbumSQL = Set(sqlIDs)
+                    } else {
+                        let userAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+                        userAlbums.enumerateObjects { col, _, _ in
+                            PHAsset.fetchAssets(in: col, options: nil).enumerateObjects { item, _, _ in
+                                inAnyAlbumIDs.insert(item.localIdentifier)
+                            }
+                        }
+                    }
+                }
+                let ratingsSnap = await MainActor.run { self.assetRatingsCache }
+                let sidecarDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/Photo Comandor/sidecars")
+                let existingSidecars: Set<String> = Set((try? FileManager.default.contentsOfDirectory(atPath: sidecarDir.path)) ?? [])
+                all.enumerateObjects { a, _, _ in
+                    let safeFile = a.localIdentifier.replacingOccurrences(of: "/", with: "_") + ".json"
+                    let r = ratingsSnap[a.localIdentifier] ?? 0
+                    let hasEdit = a.hasAdjustments || existingSidecars.contains(safeFile)
+                    let fn = ((a.value(forKey: "filename") as? String) ?? "").lowercased()
+                    let ext = (fn as NSString).pathExtension
+                    switch rule.criterion {
+                    case .favorites: if a.isFavorite { loaded.append(a) }
+                    case .fiveStars: if r == 5 { loaded.append(a) }
+                    case .fourPlusStars: if r >= 4 { loaded.append(a) }
+                    case .threePlusStars: if r >= 3 { loaded.append(a) }
+                    case .unrated: if r == 0 { loaded.append(a) }
+                    case .editedInStudio: if hasEdit { loaded.append(a) }
+                    case .uneditedOnly: if !hasEdit { loaded.append(a) }
+                    case .rawOnly:
+                        if rawExts.contains(ext) || PHAssetResource.assetResources(for: a).contains(where: { rawExts.contains(($0.originalFilename as NSString).pathExtension.lowercased()) }) { loaded.append(a) }
+                    case .jpegHeicOnly: if a.mediaType == .image && (ext == "jpg" || ext == "jpeg" || ext == "heic" || ext == "heif") { loaded.append(a) }
+                    case .videosOnly: if a.mediaType == .video { loaded.append(a) }
+                    case .livePhotosOnly: if a.mediaSubtypes.contains(.photoLive) { loaded.append(a) }
+                    case .portraitDepth: if a.mediaSubtypes.contains(.photoDepthEffect) { loaded.append(a) }
+                    case .panoramaOnly: if a.mediaSubtypes.contains(.photoPanorama) { loaded.append(a) }
+                    case .screenshotsOnly: if a.mediaSubtypes.contains(.photoScreenshot) { loaded.append(a) }
+                    case .burstOnly: if a.representsBurst { loaded.append(a) }
+                    case .last7Days: if let d = a.creationDate, d >= cut7 { loaded.append(a) }
+                    case .last30Days: if let d = a.creationDate, d >= cut30 { loaded.append(a) }
+                    case .thisYear: if let d = a.creationDate, cal.component(.year, from: d) == curYear { loaded.append(a) }
+                    case .lastYear: if let d = a.creationDate, cal.component(.year, from: d) == curYear - 1 { loaded.append(a) }
+                    case .onThisDay: if let d = a.creationDate, cal.component(.month, from: d) == curMonth, cal.component(.day, from: d) == curDay, cal.component(.year, from: d) < curYear { loaded.append(a) }
+                    case .geotagged: if a.location != nil { loaded.append(a) }
+                    case .missingGPS: if a.location == nil { loaded.append(a) }
+                    case .portraitOrientation: if a.pixelHeight > a.pixelWidth { loaded.append(a) }
+                    case .landscapeOrientation: if a.pixelWidth > a.pixelHeight { loaded.append(a) }
+                    case .highResolution: if (a.pixelWidth * a.pixelHeight) >= 20_000_000 { loaded.append(a) }
+                    case .appleKeyword:
+                        let uuid = String(a.localIdentifier.prefix(36)).uppercased()
+                        if kwUUIDs.contains(uuid) { loaded.append(a) }
+                    case .notInAnyAlbum:
+                        if let sqlSet = notInAlbumSQL {
+                            if sqlSet.contains(a.localIdentifier) && !suppressedIDs.contains(a.localIdentifier) { loaded.append(a) }
+                        } else if !inAnyAlbumIDs.contains(a.localIdentifier) && !suppressedIDs.contains(a.localIdentifier) { loaded.append(a) }
+                    }
+                }
+            } else if albumID.hasPrefix("MEDIA_") || albumID.hasPrefix("OTHER_") || albumID.hasPrefix("MEMORY_") {
+                let subMap: [String: (PHAssetCollectionType, Int)] = [
+                    "MEDIA_VIDEO": (.smartAlbum, 202),
+                    "MEDIA_SELFIES": (.smartAlbum, 210),
+                    "MEDIA_LIVE": (.smartAlbum, 213),
+                    "MEDIA_PORTRAIT": (.smartAlbum, 212),
+                    "MEDIA_PANO": (.smartAlbum, 201),
+                    "MEDIA_SLO": (.smartAlbum, 208),
+                    "MEDIA_SCREEN": (.smartAlbum, 211),
+                    "MEDIA_RAW": (.smartAlbum, 217),
+                    "OTHER_FAV": (.smartAlbum, 203),
+                    
+                    "OTHER_RECENT_SAVED": (.smartAlbum, 206),
+                    "OTHER_SHARED": (.album, 101)
+                ]
+                if let info = subMap[albumID],
+                   let col = PHAssetCollection.fetchAssetCollections(with: info.0, subtype: PHAssetCollectionSubtype(rawValue: info.1)!, options: nil).firstObject {
+                    let res = PHAsset.fetchAssets(in: col, options: opts)
+                    res.enumerateObjects { a, _, _ in loaded.append(a) }
+                } else if albumID == "OTHER_EDITED" {
+                    let all = PHAsset.fetchAssets(with: opts)
+                    all.enumerateObjects { a, _, _ in if a.hasAdjustments { loaded.append(a) } }
+                } else {
+                    loaded = await MainActor.run { SmartSearchManager.shared.assetsForSpecialCollection(albumID) }
+                }
+            } else if albumID.hasPrefix("PERSON_") || albumID.hasPrefix("GROUP_") || albumID.hasPrefix("MEMORY_") {
+                loaded = await MainActor.run { SmartSearchManager.shared.assetsForSpecialCollection(albumID) }
+            } else if albumID == "RECENTLY_DELETED" {
+                loaded = await MainActor.run { SmartSearchManager.shared.assetsForSpecialCollection("RECENTLY_DELETED") }
+            } else if albumID == "ALL_PHOTOS" {
+                let res = PHAsset.fetchAssets(with: opts)
+                res.enumerateObjects { a, _, _ in loaded.append(a) }
+            } else if let col = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumID], options: nil).firstObject {
+                let res = PHAsset.fetchAssets(in: col, options: opts)
+                res.enumerateObjects { a, _, _ in loaded.append(a) }
+            } else if let folder = PHCollectionList.fetchCollectionLists(withLocalIdentifiers: [albumID], options: nil).firstObject {
+                // Collect assets across child albums inside this folder
+                let children = PHCollection.fetchCollections(in: folder, options: nil)
+                children.enumerateObjects { child, _, _ in
+                    if let subAlbum = child as? PHAssetCollection {
+                        let res = PHAsset.fetchAssets(in: subAlbum, options: opts)
+                        res.enumerateObjects { a, _, _ in loaded.append(a) }
+                    }
+                }
+            }
+
+            if crit == 2 {
+                let keyed: [(PHAsset, String)] = loaded.map { a in
+                    let fn = (a.value(forKey: "filename") as? String)
+                        ?? PHAssetResource.assetResources(for: a).first?.originalFilename
+                        ?? a.localIdentifier
+                    return (a, fn)
+                }
+                loaded = keyed.sorted { lhs, rhs in
+                    let cmp = lhs.1.localizedStandardCompare(rhs.1)
+                    if cmp != .orderedSame {
+                        return asc ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                    }
+                    return asc ? (lhs.0.localIdentifier < rhs.0.localIdentifier) : (lhs.0.localIdentifier > rhs.0.localIdentifier)
+                }.map(\.0)
+            } else if crit == 1 {
+                loaded.sort { a, b in
+                    let da = a.modificationDate ?? a.creationDate ?? .distantPast
+                    let db = b.modificationDate ?? b.creationDate ?? .distantPast
+                    if da != db { return asc ? (da < db) : (da > db) }
+                    return asc ? (a.localIdentifier < b.localIdentifier) : (a.localIdentifier > b.localIdentifier)
+                }
+            } else {
+                loaded.sort { a, b in
+                    let da = a.creationDate ?? a.modificationDate ?? .distantPast
+                    let db = b.creationDate ?? b.modificationDate ?? .distantPast
+                    if da != db { return asc ? (da < db) : (da > db) }
+                    return asc ? (a.localIdentifier < b.localIdentifier) : (a.localIdentifier > b.localIdentifier)
+                }
+            }
+
+            let finalLoaded = loaded
+            await MainActor.run {
+                guard self.assetsLoadToken == loadTok, self.selectedAlbumID == albumID else { return }
+                self.assets = finalLoaded
+                let preheat = Array(finalLoaded.prefix(60))
+                if !preheat.isEmpty {
+                    let tOpts = PHImageRequestOptions(); tOpts.deliveryMode = .opportunistic; tOpts.resizeMode = .fast; tOpts.isNetworkAccessAllowed = true
+                    self.cachingImgMgr.startCachingImages(for: preheat, targetSize: CGSize(width: 220, height: 220), contentMode: .aspectFill, options: tOpts)
+                }
+                self.prefetchRealFilenames(for: finalLoaded)
+                KeywordIndex.shared.warm(assetIDs: finalLoaded.map(\.localIdentifier)) { [weak self] in
+                    self?.objectWillChange.send()
+                }
+                if let first = finalLoaded.first {
+                    self.isAllSelected = false
+                    self.selectedAssetIDs = [first.localIdentifier]
+                    self.selectAsset(first)
+                } else {
+                    self.selectedAsset = nil
+                    var tx = Transaction(); tx.disablesAnimations = true; withTransaction(tx) { self.isAllSelected = false; self.selectedAssetIDs.removeAll() }
+                }
+            }
+        }
+    }
+
+    func clearSelection() {
+        var tx = Transaction(); tx.disablesAnimations = true
+        withTransaction(tx) {
+            isAllSelected = false
+            selectedAssetIDs.removeAll(keepingCapacity: true)
+        }
+        statusText = "No selection"
+    }
+
+    func toggleSelection(_ asset: PHAsset) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.shift), let anchor = selectedAsset,
+           let s = assets.firstIndex(where: { $0.localIdentifier == anchor.localIdentifier }),
+           let e = assets.firstIndex(where: { $0.localIdentifier == asset.localIdentifier }) {
+            if isAllSelected { isAllSelected = false; selectedAssetIDs.removeAll(keepingCapacity: true) }
+            for i in min(s, e)...max(s, e) { selectedAssetIDs.insert(assets[i].localIdentifier) }
+            self.selectedAsset = asset
+        if !selectedAssetIDs.contains(asset.localIdentifier) { isAllSelected = false; selectedAssetIDs = [asset.localIdentifier] }; return
+        } else if flags.contains(.command) {
+            if isAllSelected {
+                isAllSelected = false
+                selectedAssetIDs = Set(assets.map(\.localIdentifier))
+                selectedAssetIDs.remove(asset.localIdentifier)
+            } else if selectedAssetIDs.contains(asset.localIdentifier) {
+                selectedAssetIDs.remove(asset.localIdentifier)
+            } else {
+                selectedAssetIDs.insert(asset.localIdentifier)
+            }
+        } else {
+            isAllSelected = false
+            selectedAssetIDs = [asset.localIdentifier]
+        }
+        selectAsset(asset)
+    }
+
+    func saveSidecar(for assetID: String, overrideRecipe: EditRecipe? = nil) {
+        let toSave = overrideRecipe ?? recipe
+        sidecarCache[assetID] = toSave
+        KeywordIndex.shared.set(assetID, keywords: toSave.keywords)
+        let overrides = rawForgeOverrides.mapValues { $0.path }
+        Task.detached(priority: .utility) {
+            SidecarFileStore.save(toSave, for: assetID)
+            UserDefaults.standard.set(overrides, forKey: "rawForgeOverridesMap")
+        }
+    }
+
+    func loadSidecar(for assetID: String) -> EditRecipe? {
+        if !rawForgeMapLoaded {
+            rawForgeMapLoaded = true
+            if let map = UserDefaults.standard.dictionary(forKey: "rawForgeOverridesMap") as? [String: String] {
+                for (k, v) in map where FileManager.default.fileExists(atPath: v) { rawForgeOverrides[k] = URL(fileURLWithPath: v) }
+            }
+        }
+        if let cached = sidecarCache[assetID] { return cached }
+        guard let rec = SidecarFileStore.load(assetID) else { return nil }
+        sidecarCache[assetID] = rec
+        return rec
+    }
+
+
+
+    func loadVisualLookUpInfo(for query: String) {
+        selectedLookUpTitle = query
+        selectedLookUpSummary = ""
+        selectedLookUpURL = nil
+        selectedLookUpThumbURL = nil
+        isLoadingLookUpInfo = true
+
+        let makeReq: (URL) -> URLRequest = { u in
+            var req = URLRequest(url: u)
+            req.setValue("Desktop/Photo Comandor/1.0 (macOS; VisualLookUp)", forHTTPHeaderField: "User-Agent")
+            return req
+        }
+
+        // 1. Hvis billedet har GPS og motivet er arkitektur/statue/vartegn, søg præcist vartegn nær GPS først
+        let lowQ = query.lowercased()
+        let isLandmarkHint = !["cow", "cattle", "bull", "calf", "dairy cow", "horse", "sheep", "goat", "dog", "cat", "deer", "fox", "swan", "duck", "rose", "tulip", "sunflower"].contains(where: { lowQ.contains($0) })
+        if isLandmarkHint, let loc = selectedAsset?.location {
+            let lat = loc.coordinate.latitude
+            let lon = loc.coordinate.longitude
+            if let geoURL = URL(string: "https://wikipedia.org") {
+                URLSession.shared.dataTask(with: makeReq(geoURL)) { data, _, _ in
+                    if let data,
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let qObj = json["query"] as? [String: Any],
+                       let geoList = qObj["geosearch"] as? [[String: Any]],
+                       let firstTitle = geoList.first?["title"] as? String {
+                        DispatchQueue.main.async {
+                            if self.selectedLookUpTitle == query {
+                                self.fetchWikipediaSummary(title: firstTitle, originalQuery: query)
+                            }
+                        }
+                        return
+                    }
+                    DispatchQueue.main.async { self.fetchWikipediaSummary(title: query, originalQuery: query) }
+                }.resume()
+                return
+            }
+        }
+        fetchWikipediaSummary(title: query, originalQuery: query)
+    }
+
+    private func fetchWikipediaSummary(title: String, originalQuery: String) {
+        let encoded = title.replacingOccurrences(of: " ", with: "_").addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? title
+        let urls = [
+            URL(string: "https://wikipedia.org"),
+            URL(string: "https://wikipedia.org")
+        ].compactMap { $0 }
+
+        func tryFetch(_ idx: Int) {
+            guard idx < urls.count else {
+                DispatchQueue.main.async {
+                    guard self.selectedLookUpTitle == originalQuery else { return }
+                    self.isLoadingLookUpInfo = false
+                    self.selectedLookUpSummary = "No direct lookup article found for \(title)."
+                    if let q = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                        self.selectedLookUpURL = URL(string: "https://google.com")
+                    }
+                }
+                return
+            }
+            var req = URLRequest(url: urls[idx])
+            req.setValue("Desktop/Photo Comandor/1.0 (macOS; VisualLookUp)", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                if let data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let extract = json["extract"] as? String, !extract.isEmpty,
+                   (json["type"] as? String) != "disambiguation" {
+                    let displayTitle = (json["title"] as? String) ?? title
+                    let pageStr = ((json["content_urls"] as? [String: Any])?["desktop"] as? [String: Any])?["page"] as? String
+                    let thumbStr = (json["thumbnail"] as? [String: Any])?["source"] as? String
+                    DispatchQueue.main.async {
+                        guard self.selectedLookUpTitle == originalQuery else { return }
+                        self.isLoadingLookUpInfo = false
+                        self.selectedLookUpTitle = displayTitle
+                        self.selectedLookUpSummary = extract
+                        self.selectedLookUpURL = pageStr.flatMap { URL(string: $0) }
+                        self.selectedLookUpThumbURL = thumbStr.flatMap { URL(string: $0) }
+                    }
+                } else {
+                    tryFetch(idx + 1)
+                }
+            }.resume()
+        }
+        tryFetch(0)
+    }
+
+    func performVisualLookUp(for asset: PHAsset? = nil) {
+        let target = asset ?? selectedAsset
+        guard let target else { visualLookUpResults = []; return }
+        let aid = target.localIdentifier
+        isAnalyzingVisualLookUp = true
+        let categorize: (String) -> (String, String) = { raw in
+            let low = raw.lowercased()
+            if ["dog", "cat", "puppy", "kitten", "pet", "animal", "mammal", "retriever", "terrier", "poodle", "shepherd", "bulldog", "tabby", "siamese", "horse", "rabbit"].contains(where: { low.contains($0) }) { return ("Animals & Pets", "pawprint.fill") }
+            if ["plant", "flower", "tree", "leaf", "blossom", "rose", "tulip", "orchid", "cactus", "fern", "grass", "forest", "flora", "garden", "botanical"].contains(where: { low.contains($0) }) { return ("Planter & Natur", "leaf.fill") }
+            if ["bird", "eagle", "owl", "duck", "swan", "gull", "sparrow", "parrot", "flamingo", "penguin"].contains(where: { low.contains($0) }) { return ("Birds", "bird.fill") }
+            if ["building", "architecture", "monument", "castle", "church", "tower", "bridge", "landmark", "statue", "museum", "palace", "cathedral"].contains(where: { low.contains($0) }) { return ("Vartegn & Arkitektur", "building.columns.fill") }
+            if ["food", "dish", "meal", "fruit", "cake", "coffee", "pizza", "bread", "dessert", "drink", "wine"].contains(where: { low.contains($0) }) { return ("Mad & Drikke", "fork.knife") }
+            if ["car", "vehicle", "bicycle", "motorcycle", "boat", "ship", "airplane", "train"].contains(where: { low.contains($0) }) { return ("Vehicles", "car.fill") }
+            return ("Objekt & Motiv", "sparkles")
+        }
+        let runVisionOnCG: (CGImage) -> Void = { [weak self] cg in
+            guard let self else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                var found: [VisualLookUpResult] = []
+                let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+                let animalReq = VNRecognizeAnimalsRequest()
+                let classReq = VNClassifyImageRequest()
+                try? handler.perform([animalReq, classReq])
+                if let animals = animalReq.results {
+                    for obs in animals {
+                        for label in obs.labels where label.confidence > 0.45 {
+                            let clean = label.identifier.replacingOccurrences(of: "_", with: " ").capitalized
+                            if !found.contains(where: { $0.title == clean }) {
+                                found.append(VisualLookUpResult(title: clean, category: "Animals & Pets", sfSymbol: "pawprint.fill", confidence: Double(label.confidence)))
+                            }
+                        }
+                    }
+                }
+                let daMap: [String: (String, String, String)] = [
+                    "cow": ("Cow", "Animals & Cattle", "pawprint.fill"),
+                    "cattle": ("Cattle (Cow)", "Animals & Cattle", "pawprint.fill"),
+                    "bovine": ("Cattle (Cow)", "Animals & Cattle", "pawprint.fill"),
+                    "bull": ("Bull", "Animals & Cattle", "pawprint.fill"),
+                    "calf": ("Calf", "Animals & Cattle", "pawprint.fill"),
+                    "dairy cow": ("Dairy Cow", "Animals & Cattle", "pawprint.fill"),
+                    "horse": ("Hest", "Dyr", "pawprint.fill"),
+                    "pony": ("Pony", "Dyr", "pawprint.fill"),
+                    "sheep": ("Sheep", "Dyr", "pawprint.fill"),
+                    "lamb": ("Lam", "Dyr", "pawprint.fill"),
+                    "goat": ("Ged", "Dyr", "pawprint.fill"),
+                    "pig": ("Gris", "Dyr", "pawprint.fill"),
+                    "deer": ("Hjort", "Wildlife", "pawprint.fill"),
+                    "fox": ("Fox", "Wildlife", "pawprint.fill"),
+                    "hare": ("Hare", "Wildlife", "pawprint.fill"),
+                    "rabbit": ("Kanin", "Dyr", "pawprint.fill"),
+                    "squirrel": ("Egern", "Wildlife", "pawprint.fill"),
+                    "dog": ("Dog", "Pets", "pawprint.fill"),
+                    "cat": ("Cat", "Pets", "pawprint.fill"),
+                    "swan": ("Svane", "Birds", "bird.fill"),
+                    "duck": ("And", "Birds", "bird.fill"),
+                    "goose": ("Goose", "Birds", "bird.fill"),
+                    "eagle": ("Eagle", "Birds", "bird.fill"),
+                    "owl": ("Ugle", "Birds", "bird.fill"),
+                    "gull": ("Gull", "Birds", "bird.fill"),
+                    "rose": ("Rose", "Planter & Blomster", "leaf.fill"),
+                    "tulip": ("Tulipan", "Planter & Blomster", "leaf.fill"),
+                    "sunflower": ("Solsikke", "Planter & Blomster", "leaf.fill"),
+                    "orchid": ("Orkidé", "Planter & Blomster", "leaf.fill"),
+                    "oak": ("Oak", "Trees", "leaf.fill"),
+                    "beech": ("Beech", "Trees", "leaf.fill"),
+                    "pine": ("Pine", "Trees", "leaf.fill")
+                ]
+                if let classes = classReq.results {
+                    let skip = Set(["structure", "outdoor", "indoor", "sky", "cloud", "water", "light", "shadow", "color", "text", "material", "surface", "pattern", "adult", "person", "people", "man", "woman", "clothing", "blue sky", "daytime", "cloudscape", "sunlight", "horizon", "scenery", "landscape", "land", "grass", "ground", "soil", "field", "meadow", "lawn", "nature", "environment", "atmosphere", "clouds", "foliage", "greenery", "plant", "wood", "stone", "rock", "sea", "ocean", "coast", "shore", "beach", "conveyance", "portal", "window", "door", "wall", "fence", "vertebrate", "mammal", "ungulate", "livestock", "fauna", "organism", "animal", "object", "artifact", "pasture", "grassland", "farm", "ranch", "countryside", "rural", "close up", "macro", "detail", "silhouette", "reflection"])
+                    for obs in classes where obs.confidence > 0.14 {
+                        let raw = obs.identifier.replacingOccurrences(of: "_", with: " ")
+                        let low = raw.lowercased()
+                        if skip.contains(low) { continue }
+                        let title: String
+                        let cat: String
+                        let sym: String
+                        if let mapped = daMap[low] {
+                            title = mapped.0; cat = mapped.1; sym = mapped.2
+                        } else {
+                            title = raw.capitalized
+                            let c = categorize(raw)
+                            cat = c.0; sym = c.1
+                        }
+                        if !found.contains(where: { $0.title == title }) {
+                            found.append(VisualLookUpResult(title: title, category: cat, sfSymbol: sym, confidence: Double(obs.confidence)))
+                        }
+                        if found.count >= 5 { break }
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard self.selectedAsset?.localIdentifier == aid else { return }
+                    self.isAnalyzingVisualLookUp = false
+                    self.visualLookUpResults = found
+                    if let first = found.first { self.loadVisualLookUpInfo(for: first.title) }
+                }
+            }
+        }
+        if let prev = previewImage, let cg = prev.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            runVisionOnCG(cg)
+        } else {
+            let opts = PHImageRequestOptions()
+            opts.deliveryMode = .fastFormat; opts.resizeMode = .fast; opts.isNetworkAccessAllowed = true
+            PHImageManager.default().requestImage(for: target, targetSize: CGSize(width: 512, height: 512), contentMode: .aspectFit, options: opts) { im, _ in
+                if let cg = im?.cgImage(forProposedRect: nil, context: nil, hints: nil) { runVisionOnCG(cg) }
+                else { DispatchQueue.main.async { self.isAnalyzingVisualLookUp = false } }
+            }
+        }
+    }
+
+    func selectAsset(_ asset: PHAsset) {
+        flushVersionPersist()
+        let token = UUID()
+        activeAssetToken = token
+        if autoSaveTask != nil { autoSaveTask?.cancel(); autoSaveTask = nil; if recipe != EditRecipe() { saveToApplePhotos() } }
+        isLoadingAsset = true
+        selectedAsset = asset
+        visualLookUpResults = []
+        videoPlayer?.pause()
+        videoPlayer = nil
+        videoDuration = 0.0
+        currentVideoAVAsset = nil
+        previewImage = nil
+        originalImage = nil
+        proxyCIImage = nil
+        cachedHeavyCI = nil; cachedSubjectMask = nil; cachedSubjectMaskKey = ""
+        strokeMaskCache.removeAllObjects(); wbPinPoint = nil
+        isPickingWhiteBalance = false; isPickingHSLColor = false; isPickingTargetColor = false; customCanvasPicker = .none
+        lastHeavyKey = ""; isRenderingFrame = false; needsAnotherRender = false
+        showFocusMask = false; showHighlightClipping = false; showShadowClipping = false
+        recipe = EditRecipe()
+        statusText = "Loading..."
+        let req = PHContentEditingInputRequestOptions(); req.isNetworkAccessAllowed = true
+        req.canHandleAdjustmentData = { $0.formatIdentifier == "com.local.ApertureStudio" }
+        if asset.mediaType == .video {
+            asset.requestContentEditingInput(with: req) { input, _ in
+                Task { @MainActor in
+                    guard token == self.activeAssetToken else { return }
+                    guard let input = input, let avAsset = input.audiovisualAsset else { self.isLoadingAsset = false; return }
+                    self.currentVideoAVAsset = avAsset
+                    if let urlAsset = avAsset as? AVURLAsset {
+                        self.currentMasterURL = urlAsset.url
+                        self.exifInfo = ExifInfo(fileName: urlAsset.url.lastPathComponent, camera: "Video", lens: "—", settings: String(format: "%.1fs", asset.duration), dimensions: "\(asset.pixelWidth) × \(asset.pixelHeight)", dateString: "—")
+                    }
+                    if let localRec = self.loadSidecar(for: asset.localIdentifier) {
+                        self.recipe = localRec
+                    } else if let adj = input.adjustmentData, adj.formatIdentifier == "com.local.ApertureStudio",
+                              let decoded = try? JSONDecoder().decode(EditRecipe.self, from: adj.data) {
+                        self.recipe = decoded
+                    }
+                    let dur = CMTimeGetSeconds(avAsset.duration)
+                    self.videoDuration = dur.isFinite ? dur : asset.duration
+                    self.setupVideoPlayer(with: avAsset)
+                    self.isLoadingAsset = false
+                    self.statusText = self.exifInfo.fileName
+                }
+            }
+            return
+        }
+        if let thumb = GridThumbCache.shared.object(forKey: asset.localIdentifier as NSString) { self.previewImage = thumb }
+        let fastOpts = PHImageRequestOptions(); fastOpts.deliveryMode = .opportunistic; fastOpts.resizeMode = .fast; fastOpts.isNetworkAccessAllowed = false
+        cachingImgMgr.requestImage(for: asset, targetSize: CGSize(width: 1200, height: 1200), contentMode: .aspectFit, options: fastOpts) { img, _ in
+            guard let img = img else { return }
+            Task { @MainActor in guard token == self.activeAssetToken, self.proxyCIImage == nil else { return }; self.previewImage = img }
+        }
+        if let idx = assets.firstIndex(where: { $0.localIdentifier == asset.localIdentifier }) {
+            let nb = [idx - 1, idx + 1, idx + 2].filter { $0 >= 0 && $0 < assets.count }.map { assets[$0] }
+            if !nb.isEmpty { cachingImgMgr.startCachingImages(for: nb, targetSize: CGSize(width: 1200, height: 1200), contentMode: .aspectFit, options: fastOpts) }
+        }
+        let preloadedSidecar = self.loadSidecar(for: asset.localIdentifier)
+        let overrideURL = self.rawForgeOverrides[asset.localIdentifier]
+        let customName = UserDefaults.standard.string(forKey: "ApertureCustomName_" + asset.localIdentifier)
+        asset.requestContentEditingInput(with: req) { input, _ in
+            guard let input = input, let url = input.fullSizeImageURL else {
+                Task { @MainActor in if token == self.activeAssetToken { self.isLoadingAsset = false; self.statusText = "Ready" } }; return
+            }
+            var recSnap = preloadedSidecar ?? EditRecipe()
+            if preloadedSidecar == nil, let adj = input.adjustmentData, adj.formatIdentifier == "com.local.ApertureStudio",
+               let decoded = try? JSONDecoder().decode(EditRecipe.self, from: adj.data) { recSnap = decoded }
+            let effURL = overrideURL ?? url
+            self.renderQueue.async {
+                var exif = readExifMetadata(from: url, asset: asset)
+                if let custom = customName, !custom.isEmpty { exif.fileName = custom }
+                let lensTxt = LensfunBridge.shared().detectLensInfo(for: url)
+                let disp = self.extractPortraitDisparity(from: url)
+                let full = self.loadSourceImage(from: effURL, recipe: recSnap)
+                var proxy: CIImage? = nil; var origNS: NSImage? = nil
+                if let full = full {
+                    let maxDim = max(full.extent.width, full.extent.height)
+                    let isPano = full.extent.width > full.extent.height * 1.8 || full.extent.height > full.extent.width * 1.8
+                    let cap: CGFloat = isPano ? 6400.0 : 2200.0
+                    let pImg = maxDim > cap ? full.transformed(by: CGAffineTransform(scaleX: cap / maxDim, y: cap / maxDim)) : full
+                    proxy = pImg
+                    if let origCG = self.ciContext.createCGImage(pImg, from: pImg.extent) { origNS = NSImage(cgImage: origCG, size: NSSize(width: origCG.width, height: origCG.height)) }
+                }
+                DispatchQueue.main.async {
+                    guard token == self.activeAssetToken else { return }
+                    self.currentMasterURL = url; self.exifInfo = exif; self.lensProfileText = lensTxt; if let px = proxy { self.runVisualLookUp(ciImage: px) }
+                    let finalRec = self.sidecarCache[asset.localIdentifier] ?? recSnap
+                    if finalRec != EditRecipe() { self.sidecarCache[asset.localIdentifier] = finalRec }; self.recipe = finalRec; self.syncVersionsForSelectedAsset(initialRecipe: finalRec)
+                    self.portraitDisparityCI = disp; self.hasPortraitDepth = (disp != nil); self.baseCIImage = full
+                    self.cachedRawCI = nil; self.lastRawKey = ""; self.cleanUpCache.removeAll(); self.cleanUpInFlight.removeAll(); self.spotHealCache.removeAll(); self.spotHealCache.removeAll(); self.cachedHeavyCI = nil; self.cachedSubjectMask = nil; self.cachedSubjectMaskKey = ""; self.lastHeavyKey = ""
+                    self.proxyCIImage = proxy; self.originalImage = origNS; self.renderPreview()
+                    self.isLoadingAsset = false; self.statusText = exif.fileName
+                }
+            }
+        }
+    }
+}
+
+extension LibraryStore {
+    nonisolated func loadSourceImage(from url: URL, recipe: EditRecipe) -> CIImage? {
+        if let raw = CIRAWFilter(imageURL: url) {
+            raw.exposure = Float(recipe.rawExposure)
+            raw.baselineExposure = Float(recipe.rawBaselineExposure)
+            raw.shadowBias = Float(recipe.rawShadowBias)
+            raw.boostAmount = Float(recipe.rawBoostAmount)
+            raw.boostShadowAmount = Float(recipe.rawBoostShadowAmount)
+            raw.localToneMapAmount = Float(recipe.rawLocalToneMapAmount)
+            raw.extendedDynamicRangeAmount = Float(recipe.rawEDRAmount)
+            if recipe.rawUseChromaticity {
+                raw.neutralChromaticity = CGPoint(x: recipe.rawNeutralChromaX, y: recipe.rawNeutralChromaY)
+            } else if abs(recipe.rawNeutralTemp - 6500.0) > 1.0 || abs(recipe.rawNeutralTint) > 0.1 {
+                raw.neutralTemperature = Float(recipe.rawNeutralTemp)
+                raw.neutralTint = Float(recipe.rawNeutralTint)
+            }
+            raw.isGamutMappingEnabled = recipe.rawGamutMapping
+            let hasCustomDenoise = recipe.aiDenoiseStrength > 0.005 || recipe.waveletLuma > 0.005 || recipe.waveletChroma > 0.005
+            if SceneReferredProcessor.isEnabled {
+                raw.extendedDynamicRangeAmount = max(2.0, Float(recipe.rawEDRAmount))
+            }
+            raw.luminanceNoiseReductionAmount = hasCustomDenoise ? 0.0 : Float(recipe.denoise)
+            raw.colorNoiseReductionAmount = hasCustomDenoise ? 0.0 : Float(recipe.colorDenoise)
+            raw.detailAmount = Float(recipe.sharpness)
+            raw.sharpnessAmount = Float(recipe.rawSharpnessAmount)
+            raw.contrastAmount = Float(recipe.rawContrastAmount)
+            raw.isLensCorrectionEnabled = recipe.rawAppleLensCorrection
+            if let base = raw.outputImage {
+                let m = max(base.extent.width, base.extent.height)
+                if m > 2200 { raw.scaleFactor = Float(2200.0 / m) }
+                else { raw.scaleFactor = 1.0 }
+                if let out = raw.outputImage { return out }
+            }
+        }
+        return CIImage(contentsOf: url, options: [.applyOrientationProperty: true])?.applyingFilter("CILinearToSRGBToneCurve")
+    }
+
+    nonisolated func applyHeavyStages(to input: CIImage, recipe: EditRecipe, masterURL: URL? = nil) -> CIImage {
+        var current = input
+        if recipe.lensCorrection > 0.01, let url = masterURL,
+           let corrected = LensfunBridge.shared().correct(current, sourceURL: url, strength: recipe.lensCorrection, manualLens: recipe.manualLens) {
+            current = corrected
+        }
+        let isRaw = masterURL.map { ["nef","dng","cr2","cr3","arw","raf","orf","rw2","pef","srw"].contains($0.pathExtension.lowercased()) } ?? false
+        if recipe.denoise > 0.001 && !isRaw {
+            let nr = CIFilter.noiseReduction()
+            nr.inputImage = current; nr.noiseLevel = Float(recipe.denoise * 0.1); nr.sharpness = Float(recipe.sharpness * 2.0)
+            if let out = nr.outputImage { current = out }
+        }
+        if recipe.waveletLuma > 0.005 || recipe.waveletChroma > 0.005 {
+            let preDenoise = current
+            current = WaveletDenoiseBridge.denoiseImage(current, lumaStrength: recipe.waveletLuma, chromaStrength: recipe.waveletChroma, detailPreservation: recipe.sharpness)
+            if SceneReferredProcessor.isEnabled && recipe.aiDenoiseDetail > 0.01 {
+                current = SceneReferredProcessor.recoverDetail(original: preDenoise, denoised: current, amount: recipe.aiDenoiseDetail)
+            }
+        }
+        return current
+    }
+
+    nonisolated func applyFilters(to input: CIImage, recipe: EditRecipe, masterURL: URL? = nil, isExport: Bool = false) -> CIImage {
+        let heavy = applyHeavyStages(to: input, recipe: recipe, masterURL: masterURL)
+        return applyFastGPUStages(to: heavy, recipe: recipe, assetKey: masterURL?.path ?? "", forceExport: isExport)
+    }
+
+    nonisolated func applyFastGPUStages(to input: CIImage, recipe: EditRecipe, overlayMaskID: UUID? = nil, assetKey: String = "", forceExport: Bool = false) -> CIImage {
+        var current = input
+
+        // 2b. Portrait Depth Bokeh (iPhone auxiliary disparity map)
+        if recipe.portraitBokehAmount > 0.005, let disp = portraitDisparityCI, disp.extent.width > 1, disp.extent.height > 1 {
+            let sx = current.extent.width / disp.extent.width
+            let sy = current.extent.height / disp.extent.height
+            let scaledDisp = disp.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            let inv = CIFilter.colorInvert()
+            inv.inputImage = scaledDisp
+            if let bgMask = inv.outputImage?.cropped(to: current.extent),
+               let blur = CIFilter(name: "CIMaskedVariableBlur") {
+                blur.setValue(current.clampedToExtent(), forKey: kCIInputImageKey)
+                blur.setValue(bgMask, forKey: "inputMask")
+                blur.setValue(recipe.portraitBokehAmount * 28.0, forKey: kCIInputRadiusKey)
+                if let out = blur.outputImage?.cropped(to: current.extent) {
+                    current = out
+                }
+            }
+        }
+
+        // 3-5. Scene-Referred White Balance, Exposure, Black Point, Highlights & Shadows
+        if SceneReferredProcessor.isEnabled, let srOut = SceneReferredProcessor.apply(to: current, recipe: recipe) {
+            current = srOut
+            if abs(recipe.brilliance) > 0.002 {
+                let mid = CIFilter.gammaAdjust()
+                mid.inputImage = current
+                mid.power = Float(max(0.68, min(1.42, 1.0 - recipe.brilliance * 0.24)))
+                if let out = mid.outputImage { current = out }
+            }
+            if abs(recipe.brightness) > 0.002 {
+                let b = CIFilter.gammaAdjust()
+                b.inputImage = current
+                b.power = Float(max(0.55, min(1.75, 1.0 - recipe.brightness * 0.38)))
+                if let out = b.outputImage { current = out }
+            }
+        } else {
+        // 3. White Balance (calibrated symmetric Kelvin + Tint response)
+        if abs(recipe.warmth - 6500.0) > 1.0 || abs(recipe.tint) > 0.1 {
+            let temp = CIFilter.temperatureAndTint()
+            temp.inputImage = current
+            let deltaK = (recipe.warmth - 6500.0)
+            temp.neutral = CIVector(x: 6500, y: 0)
+            temp.targetNeutral = CIVector(x: CGFloat(max(2000.0, min(12000.0, 6500.0 + deltaK))), y: CGFloat(recipe.tint))
+            if let out = temp.outputImage { current = out }
+        }
+
+        // 4. Brilliance, Exposure (with soft highlight shoulder), Brightness & Black Point
+        if abs(recipe.brilliance) > 0.002 {
+            let br = CIFilter.highlightShadowAdjust()
+            br.inputImage = current
+            br.highlightAmount = Float(max(0.25, min(1.0, 1.0 - max(0.0, recipe.brilliance) * 0.42)))
+            br.shadowAmount = Float(max(0.0, recipe.brilliance * 0.62))
+            if let out = br.outputImage { current = out }
+            let mid = CIFilter.gammaAdjust()
+            mid.inputImage = current
+            mid.power = Float(max(0.68, min(1.42, 1.0 - recipe.brilliance * 0.24)))
+            if let out = mid.outputImage { current = out }
+        }
+        if abs(recipe.exposure) > 0.002 {
+            let exp = CIFilter.exposureAdjust()
+            exp.inputImage = current
+            exp.ev = Float(recipe.exposure)
+            if let out = exp.outputImage { current = out }
+            if recipe.exposure > 0.40 {
+                // Filmic highlight roll-off so positive exposure opens midtones without harsh clipping
+                let shoulder = CIFilter.toneCurve()
+                shoulder.inputImage = current
+                shoulder.point0 = CGPoint(x: 0.0, y: 0.0)
+                shoulder.point1 = CGPoint(x: 0.25, y: 0.25)
+                shoulder.point2 = CGPoint(x: 0.50, y: 0.50)
+                shoulder.point3 = CGPoint(x: 0.78, y: max(0.73, 0.78 - min(0.05, (recipe.exposure - 0.25) * 0.022)))
+                shoulder.point4 = CGPoint(x: 1.0, y: 1.0)
+                if let out = shoulder.outputImage { current = out }
+            }
+        }
+        if abs(recipe.brightness) > 0.002 {
+            let b = CIFilter.gammaAdjust()
+            b.inputImage = current
+            b.power = Float(max(0.55, min(1.75, 1.0 - recipe.brightness * 0.38)))
+            if let out = b.outputImage { current = out }
+        }
+
+        // True Black Point remap: maps [bp ... 1.0] -> [0.0 ... 1.0] instead of lifting blacks to gray
+        if recipe.blackPoint > 0.001 {
+            let bp = min(0.28, recipe.blackPoint * 0.75)
+            let scale = CGFloat(1.0 / (1.0 - bp))
+            let offset = CGFloat(-bp) * scale
+            let mat = CIFilter.colorMatrix()
+            mat.inputImage = current
+            mat.rVector = CIVector(x: scale, y: 0, z: 0, w: 0)
+            mat.gVector = CIVector(x: 0, y: scale, z: 0, w: 0)
+            mat.bVector = CIVector(x: 0, y: 0, z: scale, w: 0)
+            mat.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+            mat.biasVector = CIVector(x: offset, y: offset, z: offset, w: 0)
+            if let out = mat.outputImage { current = out }
+        }
+
+        // 5. Bidirectional Highlights & Shadows (-1.0...1.0, neutral = 0.0)
+        if abs(recipe.highlights) > 0.002 || abs(recipe.shadows) > 0.002 {
+            let hlVal = max(-1.0, min(1.0, recipe.highlights))
+            let shVal = max(-1.0, min(1.0, recipe.shadows))
+            let hl = CIFilter.highlightShadowAdjust()
+            hl.inputImage = current
+            hl.highlightAmount = Float(hlVal < 0 ? max(0.05, 1.0 + hlVal * 0.85) : 1.0)
+            hl.shadowAmount = Float(shVal > 0 ? min(0.85, shVal * 0.75) : 0.0)
+            if let out = hl.outputImage { current = out }
+            if hlVal > 0.002 || shVal < -0.002 {
+                let c = CIFilter.toneCurve()
+                c.inputImage = current
+                c.point0 = CGPoint(x: 0.0, y: 0.0)
+                c.point1 = CGPoint(x: 0.25, y: max(0.06, 0.25 + min(0.0, shVal) * 0.14))
+                c.point2 = CGPoint(x: 0.50, y: 0.50 + max(0.0, hlVal) * 0.02 + min(0.0, shVal) * 0.03)
+                c.point3 = CGPoint(x: 0.75, y: min(0.94, 0.75 + max(0.0, hlVal) * 0.18))
+                c.point4 = CGPoint(x: 1.0, y: 1.0)
+                if let out = c.outputImage { current = out }
+            }
+        }
+
+        }
+
+        // 6. Tone Curve (only when modified)
+        if abs(recipe.curveShadows - 0.25) > 0.002 || abs(recipe.curveMidtones - 0.50) > 0.002 || abs(recipe.curveHighlights - 0.75) > 0.002 {
+            let curve = CIFilter.toneCurve()
+            curve.inputImage = current
+            curve.point0 = CGPoint(x: 0.0, y: 0.0)
+            let cS = min(recipe.curveShadows, recipe.curveMidtones)
+            let cH = max(recipe.curveHighlights, recipe.curveMidtones)
+            curve.point1 = CGPoint(x: 0.25, y: cS)
+            curve.point2 = CGPoint(x: 0.50, y: recipe.curveMidtones)
+            curve.point3 = CGPoint(x: 0.75, y: cH)
+            curve.point4 = CGPoint(x: 1.0, y: 1.0)
+            if let out = curve.outputImage { current = out }
+        }
+
+        // 6b. 3-Way Color Balance
+        if recipe.colorBalanceEnabled {
+            let hasH = hypot(recipe.cbHighlightsX, recipe.cbHighlightsY) > 0.002 || abs(recipe.cbHighlightsLum) > 0.002
+            let hasM = hypot(recipe.cbMidtonesX, recipe.cbMidtonesY) > 0.002 || abs(recipe.cbMidtonesLum) > 0.002
+            let hasS = hypot(recipe.cbShadowsX, recipe.cbShadowsY) > 0.002 || abs(recipe.cbShadowsLum) > 0.002
+            if hasH || hasM || hasS {
+                let wheelToRGB: (Double, Double) -> (CGFloat, CGFloat, CGFloat) = { x, y in
+                    let mag = min(1.0, hypot(x, y))
+                    if mag < 0.001 { return (0, 0, 0) }
+                    var deg = atan2(-y, x) * 180.0 / .pi
+                    if deg < 0 { deg += 360.0 }
+                    let hue = ((90.0 - deg).truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0) / 360.0
+                    let h6 = hue * 6.0; let i = Int(floor(h6)); let f = h6 - Double(i)
+                    let q = 1.0 - f; let t = f
+                    var r = 0.0, g = 0.0, b = 0.0
+                    switch i % 6 {
+                    case 0: r = 1; g = t; b = 0
+                    case 1: r = q; g = 1; b = 0
+                    case 2: r = 0; g = 1; b = t
+                    case 3: r = 0; g = q; b = 1
+                    case 4: r = t; g = 0; b = 1
+                    default: r = 1; g = 0; b = q
+                    }
+                    let avg = (r + g + b) / 3.0
+                    return (CGFloat((r - avg) * mag), CGFloat((g - avg) * mag), CGFloat((b - avg) * mag))
+                }
+                let (sr, sg, sb) = wheelToRGB(recipe.cbShadowsX, recipe.cbShadowsY)
+                let (mr, mg, mb) = wheelToRGB(recipe.cbMidtonesX, recipe.cbMidtonesY)
+                let (hr, hg, hb) = wheelToRGB(recipe.cbHighlightsX, recipe.cbHighlightsY)
+                let sLum = CGFloat(recipe.cbShadowsLum * 0.14)
+                let mLum = CGFloat(recipe.cbMidtonesLum * 0.16)
+                let hLum = CGFloat(recipe.cbHighlightsLum * 0.18)
+                let buildCoeff: (CGFloat, CGFloat, CGFloat) -> CIVector = { sC, mC, hC in
+                    let lift = sC * 0.22; let mid = mC * 0.38; let gain = 1.0 + hC * 0.35
+                    return CIVector(x: lift, y: (gain - lift + 4.0 * mid), z: -4.0 * mid, w: 0.0)
+                }
+                let poly = CIFilter.colorPolynomial()
+                poly.inputImage = current
+                poly.redCoefficients   = buildCoeff(sr + sLum, mr + mLum, hr + hLum)
+                poly.greenCoefficients = buildCoeff(sg + sLum, mg + mLum, hg + hLum)
+                poly.blueCoefficients  = buildCoeff(sb + sLum, mb + mLum, hb + hLum)
+                if let out = poly.outputImage { current = out }
+            }
+        }
+        // 7. Definition (Local Micro-Contrast)
+        if recipe.definition > 0.01 {
+            let def = CIFilter.unsharpMask()
+            def.inputImage = current; def.radius = 12.0; def.intensity = Float(recipe.definition)
+            if let out = def.outputImage { current = out }
+        }
+
+        // 8. Contrast, Vibrance, Saturation & B&W Mixer
+        let col = CIFilter.colorControls()
+        let calContrast = 1.0 + (recipe.contrast - 1.0) * 0.72; let calSat = 1.0 + (recipe.saturation - 1.0) * 0.88; col.inputImage = current; col.contrast = Float(calContrast); col.saturation = Float(calSat)
+        if let out = col.outputImage { current = out }
+
+        if abs(recipe.vibrance) > 0.01 {
+            let vib = CIFilter.vibrance()
+            vib.inputImage = current; vib.amount = Float(recipe.vibrance * 1.15)
+            if let out = vib.outputImage { current = out }
+        }
+
+        if recipe.bwEnabled {
+            let mono = CIFilter.colorMonochrome()
+            mono.inputImage = current; mono.color = CIColor(red: 0.7, green: 0.7, blue: 0.7); mono.intensity = Float(recipe.bwIntensity)
+            if let out = mono.outputImage { current = out }
+        }
+
+        // 9. Edge Sharpen & Vignette
+        if recipe.edgeSharpen > 0.01 {
+            let sh = CIFilter.sharpenLuminance()
+            sh.inputImage = current; sh.sharpness = Float(recipe.edgeSharpen)
+            if let out = sh.outputImage { current = out }
+        }
+
+        if recipe.vignette > 0.01 {
+            let vig = CIFilter.vignette()
+            vig.inputImage = current; vig.intensity = Float(recipe.vignette * 2.0); vig.radius = 1.5
+            if let out = vig.outputImage { current = out }
+        }
+
+        // 10. Horizontal Flip, Straighten & Real Aspect / Freeform Crop
+        if recipe.flipH {
+            let fExt = current.extent
+            current = current.transformed(by: CGAffineTransform(translationX: fExt.maxX + fExt.minX, y: 0).scaledBy(x: -1, y: 1))
+                .transformed(by: CGAffineTransform(translationX: -current.extent.minX, y: -current.extent.minY))
+        }
+        let hasCropRect = recipe.cropW < 0.999 || recipe.cropH < 0.999 || recipe.cropX > 0.001 || recipe.cropY > 0.001
+        if abs(recipe.straightenAngle) > 0.05 || recipe.cropZoom > 1.001 || hasCropRect {
+            let origExtent = current.extent
+            let cx = origExtent.midX, cy = origExtent.midY
+            let rad = CGFloat(recipe.straightenAngle * .pi / 180.0)
+            let isQuarterTurn = abs(abs(recipe.straightenAngle).truncatingRemainder(dividingBy: 180.0) - 90.0) < 0.5
+            let autoScale = isQuarterTurn ? 1.0 : (abs(sin(rad)) * (origExtent.height / max(1, origExtent.width)) + abs(cos(rad)))
+            let totalScale = max(autoScale, CGFloat(recipe.cropZoom))
+            var t = CGAffineTransform(translationX: cx, y: cy)
+            t = t.rotated(by: rad).scaledBy(x: totalScale, y: totalScale)
+            t = t.translatedBy(x: -cx, y: -cy)
+            let rotated = current.transformed(by: t)
+            let baseExt = isQuarterTurn ? rotated.extent : origExtent
+            let rx = max(0.0, min(0.95, recipe.cropX))
+            let ry = max(0.0, min(0.95, recipe.cropY))
+            let rw = max(0.05, min(1.0 - rx, recipe.cropW))
+            let rh = max(0.05, min(1.0 - ry, recipe.cropH))
+            let cropRect = CGRect(x: baseExt.minX + CGFloat(rx) * baseExt.width, y: baseExt.minY + CGFloat(1.0 - ry - rh) * baseExt.height, width: CGFloat(rw) * baseExt.width, height: CGFloat(rh) * baseExt.height).integral
+            let finalExt = cropRect.width >= 4 && cropRect.height >= 4 ? cropRect : baseExt
+            current = rotated.cropped(to: finalExt)
+            current = current.transformed(by: CGAffineTransform(translationX: -current.extent.minX, y: -current.extent.minY))
+        }
+
+        current = ProGPUFilters.applyDefringe(to: current, purple: recipe.defringePurple, green: recipe.defringeGreen)
+
+        // 10.5 AI Neural Engine & Gradient Masks
+        let mExt = current.extent
+        for layer in recipe.aiMasks where layer.enabled {
+            if let rawMask = generateNeuralMask(for: current, type: layer.type, inverted: layer.inverted, feather: layer.feather) {
+                let mask = ProGPUFilters.refineMask(rawMask, image: current, lumaMin: layer.lumaMin, lumaMax: layer.lumaMax, feather: layer.lumaFeather, opacity: layer.opacity)
+                var local = current
+                if abs(layer.brilliance) > 0.002 {
+                    let f = CIFilter.gammaAdjust(); f.inputImage = local
+                    f.power = Float(max(0.68, min(1.42, 1.0 - layer.brilliance * 0.24)))
+                    if let o = f.outputImage { local = o }
+                }
+                if abs(layer.exposure) > 0.001 {
+                    let f = CIFilter.exposureAdjust(); f.inputImage = local; f.ev = Float(layer.exposure)
+                    if let o = f.outputImage { local = o }
+                }
+                if abs(layer.brightness) > 0.002 {
+                    let f = CIFilter.gammaAdjust(); f.inputImage = local
+                    f.power = Float(max(0.55, min(1.75, 1.0 - layer.brightness * 0.38)))
+                    if let o = f.outputImage { local = o }
+                }
+                if abs(layer.highlights - 1.0) > 0.002 || abs(layer.shadows) > 0.002 {
+                    let hs = CIFilter.highlightShadowAdjust(); hs.inputImage = local
+                    hs.highlightAmount = Float(layer.highlights); hs.shadowAmount = Float(layer.shadows)
+                    if let o = hs.outputImage { local = o }
+                }
+                if abs(layer.contrast - 1.0) > 0.001 || abs(layer.saturation - 1.0) > 0.001 {
+                    let f = CIFilter.colorControls(); f.inputImage = local; f.contrast = Float(layer.contrast); f.saturation = Float(layer.saturation)
+                    if let o = f.outputImage { local = o }
+                }
+                if abs(layer.warmth) > 0.5 {
+                    let f = CIFilter.temperatureAndTint(); f.inputImage = local
+                    f.neutral = CIVector(x: 6500, y: 0)
+                    f.targetNeutral = CIVector(x: CGFloat(6500 + layer.warmth), y: 0)
+                    if let o = f.outputImage { local = o }
+                }
+                if layer.clarity > 0.01 {
+                    let f = CIFilter.unsharpMask(); f.inputImage = local; f.radius = 12.0; f.intensity = Float(layer.clarity * 1.4)
+                    if let o = f.outputImage { local = o }
+                }
+                let blend = CIFilter.blendWithMask()
+                blend.inputImage = local; blend.backgroundImage = current; blend.maskImage = mask
+                if let o = blend.outputImage { current = o }
+
+                if let ovID = overlayMaskID, layer.id == ovID {
+                    let redTint = CIImage(color: CIColor(red: 1.0, green: 0.15, blue: 0.1, alpha: 0.42)).cropped(to: mExt)
+                    let ov = CIFilter.blendWithMask()
+                    ov.inputImage = redTint; ov.backgroundImage = current; ov.maskImage = mask
+                    if let o = ov.outputImage { current = o }
+                }
+            }
+        }
+
+        // 11. Fast In-Memory Content-Aware Spot Healing (Cached across slider drags)
+        let ext = current.extent
+        if !recipe.spots.isEmpty {
+            let spotSig = "\(assetKey)_\(Int(ext.width))x\(Int(ext.height))_" + recipe.spots.map { String(format: "%.4f,%.4f,%.4f", $0.targetX, $0.targetY, $0.radius) }.joined(separator: ";")
+            if let cachedHealed = spotHealCache[spotSig] {
+                current = cachedHealed.transformed(by: CGAffineTransform(translationX: ext.origin.x, y: ext.origin.y)).cropped(to: ext)
+            } else {
+            let mw = max(1, Int(ext.width.rounded()))
+            let mh = max(1, Int(ext.height.rounded()))
+            let maxSide = max(ext.width, ext.height)
+            let cs = CGColorSpaceCreateDeviceGray()
+            if let mCtx = CGContext(data: nil, width: mw, height: mh, bitsPerComponent: 8, bytesPerRow: mw, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue) {
+                mCtx.setFillColor(gray: 0.0, alpha: 1.0)
+                mCtx.fill(CGRect(x: 0, y: 0, width: mw, height: mh))
+                mCtx.setFillColor(gray: 1.0, alpha: 1.0)
+                var avgR: CGFloat = 12.0
+                for spot in recipe.spots {
+                    let r = max(5.0, CGFloat(spot.radius) * maxSide)
+                    avgR = max(avgR, r)
+                    let c = CGPoint(x: CGFloat(spot.targetX) * CGFloat(mw), y: (1.0 - CGFloat(spot.targetY)) * CGFloat(mh))
+                    mCtx.fillEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+                }
+                let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                let workScale = min(1.0, 2000.0 / max(1.0, maxSide))
+                let workRect = CGRect(x: 0, y: 0, width: max(8, floor(ext.width * workScale)), height: max(8, floor(ext.height * workScale)))
+                let workCI = (workScale < 0.999)
+                    ? current.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+                        .clampedToExtent()
+                        .transformed(by: CGAffineTransform(scaleX: workScale, y: workScale))
+                        .cropped(to: workRect)
+                    : current.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y)).cropped(to: workRect)
+                if let maskCG = mCtx.makeImage(),
+                   let baseCG = ciContext.createCGImage(workCI, from: workRect, format: .RGBA8, colorSpace: srgb),
+                   let healedCG = DustDetectorBridge.inpaintCGImage(baseCG, maskCGImage: maskCG, radius: Double(avgR * workScale)) {
+                    let healedCI = CIImage(cgImage: healedCG)
+                    let sx = ext.width / max(1, healedCI.extent.width)
+                    let sy = ext.height / max(1, healedCI.extent.height)
+                    let alignedHealed = healedCI.clampedToExtent()
+                        .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                        .transformed(by: CGAffineTransform(translationX: ext.origin.x, y: ext.origin.y))
+                        .cropped(to: ext)
+                    let softMask = CIImage(cgImage: maskCG, options: [.colorSpace: NSNull()])
+                        .transformed(by: CGAffineTransform(translationX: ext.origin.x, y: ext.origin.y))
+                        .applyingGaussianBlur(sigma: 2.5)
+                        .cropped(to: ext)
+                    let blend = CIFilter.blendWithMask()
+                    blend.inputImage = alignedHealed
+                    blend.backgroundImage = current
+                    blend.maskImage = softMask
+                    if let blendedOut = blend.outputImage?.cropped(to: ext) {
+                        if let baked = ciContext.createCGImage(blendedOut, from: ext, format: .RGBA8, colorSpace: srgb) {
+                            let bakedCI = CIImage(cgImage: baked)
+                            spotHealCache[spotSig] = bakedCI
+                            current = bakedCI.transformed(by: CGAffineTransform(translationX: ext.origin.x, y: ext.origin.y)).cropped(to: ext)
+                        } else { current = blendedOut }
+                    }
+                }
+            }
+            }
+        }
+
+        // 12. Non-Destructive Brushed Adjustments
+        if !recipe.strokes.isEmpty {
+            let maxSide = max(ext.width, ext.height)
+            for stroke in recipe.strokes where !stroke.points.isEmpty {
+                let mw = max(1, Int(ext.width.rounded()))
+                let mh = max(1, Int(ext.height.rounded()))
+                let mKey = "\(stroke.id.uuidString)_\(stroke.points.count)_\(String(format: "%.4f", stroke.radius))_\(String(format: "%.3f", stroke.strength))_\(mw)x\(mh)" as NSString
+                let maskImg: CIImage
+                if let cachedMask = strokeMaskCache.object(forKey: mKey) {
+                    maskImg = cachedMask.transformed(by: CGAffineTransform(translationX: ext.origin.x, y: ext.origin.y))
+                } else {
+                    let cs = CGColorSpaceCreateDeviceGray()
+                    guard let ctx = CGContext(data: nil, width: mw, height: mh, bitsPerComponent: 8, bytesPerRow: mw, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { continue }
+                    ctx.setFillColor(gray: 0.0, alpha: 1.0)
+                    ctx.fill(CGRect(x: 0, y: 0, width: mw, height: mh))
+                    let r = max(6.0, CGFloat(stroke.radius) * maxSide)
+                    let alpha = CGFloat(min(1.0, max(0.05, stroke.strength)))
+                    let colors = [CGColor(gray: 1.0, alpha: alpha), CGColor(gray: 1.0, alpha: 0.0)] as CFArray
+                    let locs: [CGFloat] = [0.3, 1.0]
+                    if let grad = CGGradient(colorsSpace: cs, colors: colors, locations: locs) {
+                        for pt in stroke.points {
+                            let c = CGPoint(x: pt.x * CGFloat(mw), y: (1.0 - pt.y) * CGFloat(mh))
+                            ctx.drawRadialGradient(grad, startCenter: c, startRadius: 0, endCenter: c, endRadius: r, options: [])
+                        }
+                    }
+                    guard let cgM = ctx.makeImage() else { continue }
+                    let baseM = CIImage(cgImage: cgM).insertingIntermediate(cache: true)
+                    strokeMaskCache.setObject(baseM, forKey: mKey)
+                    maskImg = baseM.transformed(by: CGAffineTransform(translationX: ext.origin.x, y: ext.origin.y))
+                }
+                var adjusted = current
+                switch stroke.effect {
+                case .dodge:
+                    let f = CIFilter.exposureAdjust(); f.inputImage = current; f.ev = Float(0.9 * stroke.strength)
+                    if let o = f.outputImage { adjusted = o }
+                case .burn:
+                    let f = CIFilter.exposureAdjust(); f.inputImage = current; f.ev = Float(-0.9 * stroke.strength)
+                    if let o = f.outputImage { adjusted = o }
+                case .saturate:
+                    let f = CIFilter.colorControls(); f.inputImage = current; f.saturation = Float(1.0 + 0.8 * stroke.strength)
+                    if let o = f.outputImage { adjusted = o }
+                case .sharpen:
+                    let f = CIFilter.unsharpMask(); f.inputImage = current; f.radius = 6.0; f.intensity = Float(1.2 * stroke.strength)
+                    if let o = f.outputImage { adjusted = o }
+                case .smooth:
+                    let f = CIFilter.gaussianBlur(); f.inputImage = current; f.radius = Float(4.0 * stroke.strength)
+                    if let o = f.outputImage?.cropped(to: ext) { adjusted = o }
+                case .cleanUp:
+                    let sig = recipe.strokes.filter { $0.effect == .cleanUp && !$0.points.isEmpty }.map { "\($0.id.uuidString)_\($0.points.count)" }.joined(separator: "_")
+                    if !sig.isEmpty, let resCI = cleanUpCache[sig] {
+                        let scaled = resCI.transformed(by: CGAffineTransform(scaleX: ext.width / max(1, resCI.extent.width), y: ext.height / max(1, resCI.extent.height)))
+                        current = scaled.transformed(by: CGAffineTransform(translationX: ext.origin.x, y: ext.origin.y)).cropped(to: ext)
+                    }
+                    continue
+                }
+                let blend = CIFilter.blendWithMask()
+                blend.inputImage = adjusted
+                blend.backgroundImage = current
+                blend.maskImage = maskImg
+                if let out = blend.outputImage { current = out }
+            }
+        }
+
+        current = applyAIForegroundBackground(to: current, recipe: recipe, assetID: aiMaskCacheKey(assetID: assetKey, recipe: recipe, extent: current.extent))
+        current = applyPrecisionAndColorTools(to: current, recipe: recipe, focusMask: (isRenderingExport || forceExport) ? false : showFocusMask, rangeMask: (isRenderingExport || forceExport) ? false : showColorRangeMask, selectedSliceIdx: selectedColorSliceIndex)
+        current = applyGradientMasks(to: current, recipe: recipe)
+        current = applyTextureAndHSL(to: current, recipe: recipe)
+        current = applyThreeWayColorWheels(to: current, recipe: recipe)
+        current = applyCreativeLooksAndGrading(to: current, recipe: recipe)
+        current = applyStyleAndFilmLab(to: current, recipe: recipe)
+        let effScale = (isRenderingExport && recipe.exportSuperRes2x) ? max(superResScale, 2) : superResScale
+        current = applySuperResolutionAndClipping(to: current, scale: effScale, hiClip: (isRenderingExport || forceExport) ? false : showHighlightClipping, shClip: (isRenderingExport || forceExport) ? false : showShadowClipping)
+        if !(isRenderingExport || forceExport) {
+            current = ProGPUFilters.applySoftProofing(to: current, enabled: recipe.softProofEnabled, profileIndex: recipe.softProofProfile, gamutWarning: recipe.softProofGamutWarning)
+        }
+        return current
+    }
+
+    func decodeEditRecipeSafely(from data: Data) -> EditRecipe? {
+        if let exact = try? JSONDecoder().decode(EditRecipe.self, from: data) { return exact }
+        guard let baseData = try? JSONEncoder().encode(EditRecipe()),
+              var baseDict = try? JSONSerialization.jsonObject(with: baseData) as? [String: Any],
+              let savedDict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        for (k, v) in savedDict { baseDict[k] = v }
+        guard let merged = try? JSONSerialization.data(withJSONObject: baseDict) else { return nil }
+        return try? JSONDecoder().decode(EditRecipe.self, from: merged)
+    }
+
+    func scheduleSidecarSave() {
+        guard !isLoadingAsset, let aid = selectedAsset?.localIdentifier else { return }
+        let snap = self.recipe
+        sidecarSaveTask?.cancel()
+        sidecarSaveTask = Task {
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            self.saveSidecar(for: aid, overrideRecipe: snap)
+        }
+    }
+
+    func resetAdjustments() {
+        autoSaveTask?.cancel(); autoSaveTask = nil
+        wbPinPoint = nil
+        activeBrushTool = 0
+        customCanvasPicker = .none
+        recipe = EditRecipe()
+        renderPreview()
+        statusText = "Adjustments reset"
+    }
+
+    func renderPreview(isInteractive: Bool = false) {
+        if selectedAsset?.mediaType == .video {
+            currentVideoRecipeBox.recipe = self.recipe
+            if let item = videoPlayer?.currentItem {
+                item.videoComposition = makeVideoComposition(for: item.asset, recipeBox: currentVideoRecipeBox)
+            }
+            if !isInteractive && autoSaveEnabled && !isLoadingAsset { scheduleAutoSave() }
+            return
+        }
+        if proxyCIImage == nil, let img = previewImage ?? originalImage, let cgInit = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let ci = CIImage(cgImage: cgInit)
+            proxyCIImage = ci
+            if originalImage == nil { originalImage = img }
+        }
+        guard let source = proxyCIImage else { return }
+        if recipe == EditRecipe() && !showFocusMask && !showHighlightClipping && !showShadowClipping {
+            if !isInteractive && autoSaveEnabled && !isLoadingAsset { scheduleAutoSave() }
+            self.needsRender = false
+            self.cachedHeavyCI = nil; self.lastHeavyKey = ""
+            if let aid = self.selectedAsset?.localIdentifier { self.editedThumbnails.removeValue(forKey: aid) }
+            let rawWasDirty = !self.lastRawKey.isEmpty
+            self.cachedRawCI = nil; self.lastRawKey = ""
+            if let orig = originalImage { self.previewImage = orig }
+            self.metalRenderer?.update(image: source, edr: SceneReferredProcessor.isEnabled)
+            if rawWasDirty, let u = self.currentMasterURL {
+                let tok = self.activeAssetToken
+                self.renderQueue.async {
+                    if let fresh = self.loadSourceImage(from: u, recipe: EditRecipe()) {
+                        let m = max(fresh.extent.width, fresh.extent.height)
+                        let cap: CGFloat = (fresh.extent.width > fresh.extent.height * 1.8 || fresh.extent.height > fresh.extent.width * 1.8) ? 6400.0 : 2200.0
+                        let px = m > cap ? fresh.transformed(by: CGAffineTransform(scaleX: cap / m, y: cap / m)) : fresh
+                        let cg = self.ciContext.createCGImage(px, from: px.extent)
+                        DispatchQueue.main.async {
+                            guard tok == self.activeAssetToken, self.recipe == EditRecipe() else { return }
+                            self.proxyCIImage = px
+                            if let cg {
+                                let ns = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                                self.originalImage = ns; self.previewImage = ns
+                            }
+                            self.metalRenderer?.update(image: px, edr: SceneReferredProcessor.isEnabled)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if !isInteractive && autoSaveEnabled && !isLoadingAsset { scheduleAutoSave() }
+        if isRendering {
+            needsRender = true
+            if !isInteractive { pendingInteractive = false }
+            return
+        }
+        pendingInteractive = isInteractive
+        isRendering = true
+        let renderStart = CACurrentMediaTime()
+        let renderToken = self.activeAssetToken
+        let r = self.recipe; let assetID = self.selectedAsset?.localIdentifier ?? ""; let url = self.rawForgeOverrides[assetID] ?? self.currentMasterURL; let ovMaskID = self.showMaskOverlay ? self.selectedMaskID : nil
+        let rawKey = "\(url?.path ?? "")|\(r.rawExposure)|\(r.rawBaselineExposure)|\(r.rawShadowBias)|\(r.rawBoostAmount)|\(r.rawBoostShadowAmount)|\(r.rawLocalToneMapAmount)|\(r.rawEDRAmount)|\(r.rawNeutralTemp)|\(r.rawNeutralTint)|\(r.rawNeutralChromaX)|\(r.rawNeutralChromaY)|\(r.rawUseChromaticity)|\(r.rawGamutMapping)|\(r.rawSharpnessAmount)|\(r.rawContrastAmount)|\(r.rawAppleLensCorrection)"
+        let lensKey = "\(r.lensCorrection)|\(r.manualLens ?? "")"
+        let heavyKey = "\(url?.path ?? "")|\(rawKey)|\(r.denoise)|\(r.colorDenoise)|\(r.sharpness)|\(r.waveletLuma)|\(r.waveletChroma)|\(lensKey)"
+        let prevRawKey = self.lastRawKey
+        let prevRaw = self.cachedRawCI
+        let prevKey = self.lastHeavyKey
+        let prevHeavy = self.cachedHeavyCI
+        let lensChanged = !prevKey.hasSuffix("|\(lensKey)")
+
+        renderQueue.async {
+            var baseForTone: CIImage
+            if heavyKey == prevKey, let cached = prevHeavy {
+                baseForTone = cached
+            } else if isInteractive && !lensChanged, let cached = prevHeavy {
+                baseForTone = cached
+            } else {
+                var active = source
+                if rawKey == prevRawKey, let cachedRaw = prevRaw {
+                    active = cachedRaw
+                } else if let u = url, let rawOut = self.loadSourceImage(from: u, recipe: r) {
+                    let m = max(rawOut.extent.width, rawOut.extent.height)
+                    active = (m > 2200 ? rawOut.clampedToExtent().transformed(by: CGAffineTransform(scaleX: 2200.0 / m, y: 2200.0 / m)).cropped(to: CGRect(x: 0, y: 0, width: floor(rawOut.extent.width * 2200.0 / m), height: floor(rawOut.extent.height * 2200.0 / m))) : rawOut).insertingIntermediate(cache: true)
+                    DispatchQueue.main.async {
+                        self.cachedRawCI = active
+                        self.lastRawKey = rawKey
+                    }
+                }
+                baseForTone = self.applyHeavyStages(to: active, recipe: r, masterURL: url).insertingIntermediate(cache: true)
+                DispatchQueue.main.async {
+                    self.cachedHeavyCI = baseForTone
+                    self.lastHeavyKey = heavyKey
+                }
+            }
+            var dragInput = baseForTone
+            if isInteractive {
+                let maxDragDim = max(dragInput.extent.width, dragInput.extent.height)
+                if maxDragDim > 1280 {
+                    let sc = 1280.0 / maxDragDim
+                    dragInput = dragInput.transformed(by: CGAffineTransform(scaleX: sc, y: sc))
+                }
+            }
+            let out = self.applyFastGPUStages(to: dragInput, recipe: r, overlayMaskID: ovMaskID, assetKey: assetID)
+            let useEDR = SceneReferredProcessor.isEnabled || r.rawEDRAmount > 0.01
+            self.metalRenderer?.update(image: out, edr: useEDR)
+            var cg: CGImage? = nil
+            if !isInteractive {
+                let mDim = max(1.0, max(out.extent.width, out.extent.height))
+                let thSc = min(1.0, 180.0 / mDim)
+                let thCI = thSc < 0.99 ? out.transformed(by: CGAffineTransform(scaleX: thSc, y: thSc)) : out
+                cg = self.ciContext.createCGImage(thCI, from: thCI.extent)
+            }
+
+            var histCG: CGImage?
+            if !isInteractive {
+                let hist = CIFilter.histogramDisplay()
+                let areaHist = CIFilter.areaHistogram()
+                let maxHistDim = max(1.0, max(out.extent.width, out.extent.height))
+                let histScale = min(1.0, 128.0 / maxHistDim)
+                let smallHistImg = out.transformed(by: CGAffineTransform(scaleX: histScale, y: histScale))
+            areaHist.inputImage = smallHistImg; areaHist.extent = smallHistImg.extent; areaHist.count = 256; areaHist.scale = 15.0
+            if let hData = areaHist.outputImage {
+                    hist.inputImage = hData; hist.height = 70; hist.highLimit = 1.0; hist.lowLimit = 0.0
+                    if let hOut = hist.outputImage { histCG = self.ciContext.createCGImage(hOut, from: hOut.extent) }
+                }
+            }
+
+            let elapsedMs = (CACurrentMediaTime() - renderStart) * 1000.0
+            let fpsEst = elapsedMs > 0.1 ? min(120, max(1, Int((1000.0 / elapsedMs).rounded()))) : 120
+            let tip: String
+            if self.superResScale > 1 { tip = "Coach: Super-Res \(self.superResScale)x active — switch to 1x while editing for 4× faster GPU" }
+            else if r.waveletLuma > 0.01 || r.waveletChroma > 0.01 { tip = "Coach: Wavelet Denoise runs on CPU — adjust light/color first for 120 fps" }
+            else if !r.aiMasks.isEmpty && elapsedMs > 35 { tip = "Coach: AI Maske aktiv (\(String(format: "%.0f", elapsedMs)) ms) — maske caches automatisk" }
+            else if elapsedMs > 28 { tip = "Coach: Heavy pipeline (\(String(format: "%.0f", elapsedMs)) ms) — hold ⌘/⌥ on sliders for fine-tuning" }
+            else { tip = "Coach: Metal EDR 16-bit locked at \(fpsEst) fps (\(String(format: "%.1f", elapsedMs)) ms) ✓" }
+            DispatchQueue.main.async {
+                if !isInteractive {
+                    self.lastRenderMs = elapsedMs
+                    self.liveDragFPS = fpsEst
+                    self.perfCoachTip = tip
+                }
+                self.isRendering = false
+                if renderToken == self.activeAssetToken {
+                    if let cg = cg {
+                        self.onLiveCGImage?(cg)
+                        if true {
+                            let ns = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                            self.previewImage = ns
+                            if !isInteractive, let aid = self.selectedAsset?.localIdentifier {
+                                self.editedThumbnails[aid] = ns
+                            }
+                        }
+                    }
+                    if let hcg = histCG { self.histogramImage = NSImage(cgImage: hcg, size: NSSize(width: hcg.width, height: hcg.height)) }
+                }
+                if self.needsRender { let ni = self.pendingInteractive; self.needsRender = false; self.renderPreview(isInteractive: ni) } else if !isInteractive && self.autoSaveEnabled && !self.isLoadingAsset { self.scheduleAutoSave() }
+            }
+        }
+    }
+
+
+    private func runPersistentLamaWorker(py: String, script: String, src: String, msk: String, out: String) {
+        lamaWorkerLock.lock()
+        defer { lamaWorkerLock.unlock() }
+        if lamaProcess == nil || !(lamaProcess?.isRunning ?? false) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: py)
+            proc.arguments = [script, "--worker"]
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = outPipe
+            do {
+                try proc.run()
+                // Wait for READY signal once on startup
+                var buf = Data()
+                while true {
+                    let chunk = outPipe.fileHandleForReading.availableData
+                    if chunk.isEmpty { break }
+                    buf.append(chunk)
+                    if let s = String(data: buf, encoding: .utf8), s.contains("READY") { break }
+                }
+                lamaProcess = proc
+                lamaStdin = inPipe.fileHandleForWriting
+                lamaStdout = outPipe.fileHandleForReading
+            } catch {
+                lamaProcess = nil
+            }
+        }
+        guard let stdin = lamaStdin, let stdout = lamaStdout else { return }
+        if let cmdData = "\(src)\t\(msk)\t\(out)\n".data(using: .utf8) {
+            stdin.write(cmdData)
+            var resp = Data()
+            while true {
+                let chunk = stdout.availableData
+                if chunk.isEmpty {
+                    lamaProcess = nil
+                    break
+                }
+                resp.append(chunk)
+                if let s = String(data: resp, encoding: .utf8), s.contains("\n") { break }
+            }
+        }
+    }
+
+    func runCleanUpInpaint() {
+        guard let asset = selectedAsset else { return }
+        let aid = asset.localIdentifier
+        let cleanUpStrokes = recipe.strokes.filter { $0.effect == .cleanUp && !$0.points.isEmpty }
+        guard !cleanUpStrokes.isEmpty else {
+            cleanUpCache.removeAll()
+            cachedHeavyCI = nil; lastHeavyKey = ""
+            renderPreview(isInteractive: false)
+            return
+        }
+        guard let srcBase = proxyCIImage else { return }
+        let ext = srcBase.extent
+        let maxSide = max(ext.width, ext.height)
+        let mw = max(1, Int(ext.width.rounded()))
+        let mh = max(1, Int(ext.height.rounded()))
+        let cs = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(data: nil, width: mw, height: mh, bitsPerComponent: 8, bytesPerRow: mw, space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+        ctx.setFillColor(gray: 0.0, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: mw, height: mh))
+        ctx.setFillColor(gray: 1.0, alpha: 1.0)
+        for st in cleanUpStrokes {
+            let r = max(8.0, CGFloat(st.radius) * maxSide)
+            for pt in st.points {
+                let c = CGPoint(x: pt.x * CGFloat(mw), y: (1.0 - pt.y) * CGFloat(mh))
+                ctx.fillEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+            }
+        }
+        guard let combinedMaskCG = ctx.makeImage(),
+              let srcCG = ciContext.createCGImage(srcBase, from: ext) else { return }
+        self.statusText = "Erasing with LaMa AI..."
+        let bundledPy = Bundle.main.resourceURL?.appendingPathComponent("venv/bin/python").path ?? ""
+        let py = FileManager.default.fileExists(atPath: bundledPy) ? bundledPy : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/Photo Comandor/.venv/bin/python").path
+        let bundledScript = Bundle.main.resourceURL?.appendingPathComponent("run_lama_inpaint.py").path ?? ""
+        let script = FileManager.default.fileExists(atPath: bundledScript) ? bundledScript : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop/Photo Comandor/run_lama_inpaint.py").path
+        let tmpDir = FileManager.default.temporaryDirectory
+        let srcURL = tmpDir.appendingPathComponent("lama_src_unified.png")
+        let mskURL = tmpDir.appendingPathComponent("lama_msk_unified.png")
+        let outURL = tmpDir.appendingPathComponent("lama_out_unified.png")
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? FileManager.default.removeItem(at: outURL)
+            let writeImg: (CGImage, URL, CFString) -> Void = { cg, url, uti in
+                if let dst = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) {
+                    CGImageDestinationAddImage(dst, cg, nil); CGImageDestinationFinalize(dst)
+                }
+            }
+            writeImg(srcCG, srcURL, "public.jpeg" as CFString)
+            writeImg(combinedMaskCG, mskURL, "public.png" as CFString)
+            self.runPersistentLamaWorker(py: py, script: script, src: srcURL.path, msk: mskURL.path, out: outURL.path)
+            let resCI: CIImage? = (try? Data(contentsOf: outURL)).flatMap { d in
+                guard let src = CGImageSourceCreateWithData(d as CFData, nil),
+                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+                return CIImage(cgImage: cg)
+            }
+            DispatchQueue.main.async {
+                if let resCI = resCI, self.selectedAsset?.localIdentifier == aid {
+                    let sig = self.recipe.strokes.filter { $0.effect == .cleanUp && !$0.points.isEmpty }.map { "\($0.id.uuidString)_\($0.points.count)" }.joined(separator: "_")
+                    if !sig.isEmpty { self.cleanUpCache[sig] = resCI }
+                    self.statusText = "Visket ud ✓"
+                    self.renderPreview(isInteractive: false)
+                } else {
+                    self.statusText = "Visk ud fejlede"
+                }
+            }
+        }
+    }
+
+    private func applyMLCB(to r: inout EditRecipe, src: CIImage) {
+        let f = CIFilter.areaAverage(); f.inputImage = src; f.extent = src.extent; guard let out = f.outputImage else { return }
+        var px = [UInt8](repeating: 0, count: 4); ciContext.render(out, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        let rv = Double(px[0])/255.0, gv = Double(px[1])/255.0, bv = Double(px[2])/255.0, avg = (rv+gv+bv)/3.0
+        let filters = src.autoAdjustmentFilters(options: [.enhance: true, .redEye: false])
+        var hasFaces = false
+        var tempDelta = 0.0, tintDelta = 0.0
+        for f in filters {
+            if f.name == "CIFaceBalance" { hasFaces = true }
+            if f.name == "CITemperatureAndTint", let vec = f.value(forKey: "inputTargetNeutral") as? CIVector, vec.count >= 2 {
+                tempDelta = max(-1200.0, min(1200.0, 6500.0 - Double(vec.x)))
+                tintDelta = max(-25.0, min(25.0, -Double(vec.y)))
+            }
+        }
+        let scale = hasFaces ? 0.35 : 0.65
+        let dr = max(-0.35, min(0.35, (avg-rv)*1.6*scale)), dg = max(-0.35, min(0.35, (avg-gv)*1.6*scale)), db = max(-0.35, min(0.35, (avg-bv)*1.6*scale))
+        let wx = max(-0.55, min(0.55, (db-dg)*0.866)), wy = max(-0.55, min(0.55, -(dr-0.5*(dg+db))))
+        r.warmth = (6500.0 + tempDelta * scale).rounded()
+        r.tint = (tintDelta * scale).rounded()
+        r.colorBalanceEnabled = true; r.cbShadowsX = wx*0.5; r.cbShadowsY = wy*0.5; r.cbMidtonesX = wx*0.8; r.cbMidtonesY = wy*0.8; r.cbHighlightsX = wx*0.6; r.cbHighlightsY = wy*0.6
+    }
+    func autoMLColorBalance() {
+        var targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        if targets.isEmpty, let sel = selectedAsset { targets = [sel] }
+        guard !targets.isEmpty else { return }
+        if let sel = selectedAsset, targets.contains(where: { $0.localIdentifier == sel.localIdentifier }), let src = proxyCIImage ?? baseCIImage {
+            applyMLCB(to: &recipe, src: src); saveSidecar(for: sel.localIdentifier, overrideRecipe: recipe); renderPreview()
+        }
+        if targets.count == 1 { statusText = "ML Auto Color Balance anvendt ✓"; return }
+        statusText = "Batch ML Color Balance (\(targets.count) fotos)..."; let selID = selectedAsset?.localIdentifier
+        Task.detached(priority: .userInitiated) {
+            var done = 0
+            for asset in targets where asset.mediaType == .image {
+                let aid = asset.localIdentifier; let isSel = (aid == selID)
+                var baseR = await MainActor.run { isSel ? self.recipe : (self.loadSidecar(for: aid) ?? EditRecipe()) }
+                let ov = await MainActor.run { self.rawForgeOverrides[aid] }
+                let inp: PHContentEditingInput? = await withCheckedContinuation { c in let r = PHContentEditingInputRequestOptions(); r.isNetworkAccessAllowed = true; r.canHandleAdjustmentData = { $0.formatIdentifier == "com.local.ApertureStudio" }; asset.requestContentEditingInput(with: r) { i, _ in c.resume(returning: i) } }
+                guard let input = inp, let url = input.fullSizeImageURL, let fullCI = await MainActor.run(body: { self.loadSourceImage(from: ov ?? url, recipe: baseR) }) else { continue }
+                if !isSel { await MainActor.run { self.applyMLCB(to: &baseR, src: fullCI); self.saveSidecar(for: aid, overrideRecipe: baseR) } }
+                var outCI = await MainActor.run { self.applyFilters(to: fullCI, recipe: baseR, masterURL: url) }
+                if outCI.extent.origin != .zero && !outCI.extent.isInfinite { outCI = outCI.transformed(by: CGAffineTransform(translationX: -outCI.extent.origin.x, y: -outCI.extent.origin.y)) }
+                let out = PHContentEditingOutput(contentEditingInput: input)
+                // Omit PHAdjustmentData so Apple Photos enables native Revert to Original
+                try? self.ciContext.writeJPEGRepresentation(of: outCI, to: out.renderedContentURL, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95])
+                if let cg = self.ciContext.createCGImage(outCI, from: outCI.extent) { let th = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)); await MainActor.run { self.editedThumbnails[aid] = th; GridThumbCache.shared.setObject(th, forKey: aid as NSString) } }
+                let ok: Bool = await withCheckedContinuation { c in PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest(for: asset).contentEditingOutput = out }) { ok, _ in c.resume(returning: ok) } }
+                if ok { done += 1; await MainActor.run { NotificationCenter.default.post(name: NSNotification.Name("RefreshAssetThumb"), object: aid); self.statusText = "Batch ML Color Balance (\(done)/\(targets.count))..." } }
+            }
+            await MainActor.run { self.statusText = "Batch ML Color Balance completed (\(done)/\(targets.count) photos) ✓" }
+        }
+    }
+    func liftFromAsset(_ asset: PHAsset) {
+        let aid = asset.localIdentifier
+        if aid == selectedAsset?.localIdentifier, !isLoadingAsset {
+            saveSidecar(for: aid, overrideRecipe: recipe)
+            liftedRecipe = recipe
+            statusText = "Copied adjustments!"
+            return
+        }
+        if let local = loadSidecar(for: aid) {
+            liftedRecipe = local
+            statusText = "Copied adjustments!"
+            return
+        }
+        let req = PHContentEditingInputRequestOptions(); req.isNetworkAccessAllowed = true
+        req.canHandleAdjustmentData = { $0.formatIdentifier == "com.local.ApertureStudio" }
+        asset.requestContentEditingInput(with: req) { input, _ in
+            Task { @MainActor in
+                if let adj = input?.adjustmentData, adj.formatIdentifier == "com.local.ApertureStudio",
+                   let decoded = try? JSONDecoder().decode(EditRecipe.self, from: adj.data) {
+                    self.saveSidecar(for: aid, overrideRecipe: decoded)
+                    self.liftedRecipe = decoded
+                    self.statusText = "Copied adjustments from photo!"
+                } else if aid == self.selectedAsset?.localIdentifier {
+                    self.liftedRecipe = self.recipe
+                    self.statusText = "Copied adjustments!"
+                } else {
+                    self.liftedRecipe = EditRecipe()
+                    self.statusText = "Copied default recipe (no prior edits)"
+                }
+            }
+        }
+    }
+
+    func stampToSelectedAssets() {
+        guard var lifted = liftedRecipe else { statusText = "Nothing copied yet"; return }
+        lifted.spots = []; lifted.strokes = []; lifted.straightenAngle = 0
+        lifted.cropX = 0; lifted.cropY = 0; lifted.cropW = 1; lifted.cropH = 1; lifted.cropZoom = 1
+        var targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        if targets.isEmpty, let sel = selectedAsset { targets = [sel] }
+        guard !targets.isEmpty else { statusText = "No photo selected"; return }
+        statusText = targets.count == 1 ? "Pasting adjustments..." : "Pasting edits to \(targets.count) photos..."
+        if let sel = selectedAsset, targets.contains(where: { $0.localIdentifier == sel.localIdentifier }) {
+            saveSidecar(for: sel.localIdentifier, overrideRecipe: lifted)
+            recipe = lifted
+            renderPreview()
+        }
+        for asset in targets {
+            let aid = asset.localIdentifier
+            let existing = loadSidecar(for: aid) ?? EditRecipe()
+            var mergedRecipe = lifted
+            mergedRecipe.rating = existing.rating
+            mergedRecipe.isRejected = existing.isRejected
+            mergedRecipe.keywords = existing.keywords
+            saveSidecar(for: aid, overrideRecipe: mergedRecipe)
+            let ovURL = self.rawForgeOverrides[aid]
+            let req = PHContentEditingInputRequestOptions(); req.isNetworkAccessAllowed = true; req.canHandleAdjustmentData = { $0.formatIdentifier == "com.local.ApertureStudio" }
+            asset.requestContentEditingInput(with: req) { input, _ in
+                guard let input = input, let url = input.fullSizeImageURL,
+                      let fullCI = self.loadSourceImage(from: ovURL ?? url, recipe: mergedRecipe) else { return }
+                var rendered = self.applyFilters(to: fullCI, recipe: mergedRecipe, masterURL: ovURL ?? url, isExport: true)
+                if rendered.extent.origin != .zero && !rendered.extent.isInfinite {
+                    rendered = rendered.transformed(by: CGAffineTransform(translationX: -rendered.extent.origin.x, y: -rendered.extent.origin.y))
+                }
+                let output = PHContentEditingOutput(contentEditingInput: input)
+                // Omit PHAdjustmentData so Apple Photos enables native Revert to Original
+                try? self.ciContext.writeJPEGRepresentation(of: rendered, to: output.renderedContentURL, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95])
+                if let cg = self.ciContext.createCGImage(rendered, from: rendered.extent) {
+                    let thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                    Task { @MainActor in
+                        self.editedThumbnails[aid] = thumb
+                        GridThumbCache.shared.setObject(thumb, forKey: aid as NSString)
+                        if self.selectedAsset?.localIdentifier == aid { self.previewImage = thumb }
+                    }
+                }
+                PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest(for: asset).contentEditingOutput = output }) { ok, _ in
+                    Task { @MainActor in
+                        if ok { NotificationCenter.default.post(name: NSNotification.Name("RefreshAssetThumb"), object: aid) }
+                        self.statusText = targets.count == 1 ? "Pasted adjustments!" : "Pasted edits to \(targets.count) photos!"
+                    }
+                }
+            }
+        }
+    }
+    func stampAdjustments() { stampToSelectedAssets() }
+
+    func scheduleAutoSave() {
+        autoSaveTask?.cancel()
+        autoSaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            self.autoSaveTask = nil; self.saveToApplePhotos()
+        }
+    }
+
+    func revertToOriginal() {
+        autoSaveTask?.cancel()
+        autoSaveTask = nil
+        var targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        if targets.isEmpty, let sel = selectedAsset { targets = [sel] }
+        guard !targets.isEmpty else { return }
+        for asset in targets {
+            let aid = asset.localIdentifier
+            if let oldOut = rawForgeOverrides.removeValue(forKey: aid) {
+                try? FileManager.default.removeItem(at: oldOut)
+            }
+            sidecarCache.removeValue(forKey: aid)
+            editedThumbnails.removeValue(forKey: aid)
+            assetRatingsCache.removeValue(forKey: aid)
+            GridThumbCache.shared.removeObject(forKey: aid as NSString)
+            try? FileManager.default.removeItem(at: GridThumbCache.diskURL(aid))
+            SidecarFileStore.delete(aid)
+            UserDefaults.standard.removeObject(forKey: "ApertureSidecar_" + aid)
+        }
+        UserDefaults.standard.set(rawForgeOverrides.mapValues { $0.path }, forKey: "rawForgeOverridesMap")
+        cachedRawCI = nil; lastRawKey = ""; cachedHeavyCI = nil; lastHeavyKey = ""; cleanUpCache.removeAll(); spotHealCache.removeAll(); strokeMaskCache.removeAllObjects(); cachedSubjectMask = nil; cachedSubjectMaskKey = ""; wbPinPoint = nil; isPickingWhiteBalance = false; isPickingHSLColor = false; isPickingTargetColor = false; customCanvasPicker = .none; activeBrushTool = 0; recipe = EditRecipe()
+        if selectedAsset != nil { renderPreview() }
+        isSaving = true
+        statusText = targets.count == 1 ? "Reverting to Original Master..." : "Batch resetting \(targets.count) photos..."
+        PHPhotoLibrary.shared().performChanges({
+            for asset in targets {
+                PHAssetChangeRequest(for: asset).revertAssetContentToOriginal()
+            }
+        }) { ok, _ in
+            Task { @MainActor in
+                self.isSaving = false
+                for asset in targets {
+                    let aid = asset.localIdentifier
+                    GridThumbCache.shared.removeObject(forKey: aid as NSString)
+                    NotificationCenter.default.post(name: NSNotification.Name("RefreshAssetThumb"), object: aid)
+                }
+                if let sel = self.selectedAsset, targets.contains(where: { $0.localIdentifier == sel.localIdentifier }) {
+                    self.recipe = EditRecipe()
+                    self.selectAsset(sel)
+                }
+                self.statusText = targets.count == 1 ? "Reverted to Original Master!" : "Reset \(targets.count) photos to Original Master!"
+            }
+        }
+    }
+
+    func saveToApplePhotos() {
+        guard let asset = selectedAsset else { return }
+        let recipeSnap = self.recipe
+        let effectiveURL = self.rawForgeOverrides[asset.localIdentifier]
+        isSaving = true; statusText = "Saving to Apple Photos..."
+        let req = PHContentEditingInputRequestOptions(); req.isNetworkAccessAllowed = true
+        req.canHandleAdjustmentData = { $0.formatIdentifier == "com.local.ApertureStudio" }
+        if asset.mediaType == .video {
+            asset.requestContentEditingInput(with: req) { input, _ in
+                guard let input = input, let avAsset = input.audiovisualAsset else {
+                    Task { @MainActor in self.isSaving = false; self.statusText = "Video save failed" }; return
+                }
+                let output = PHContentEditingOutput(contentEditingInput: input)
+                // Omit PHAdjustmentData so Apple Photos enables native Revert to Original
+                let box = VideoRecipeBox(); box.recipe = recipeSnap
+                let comp = self.makeVideoComposition(for: avAsset, recipeBox: box)
+                guard let export = AVAssetExportSession(asset: avAsset, presetName: AVAssetExportPresetHighestQuality) else {
+                    Task { @MainActor in self.isSaving = false; self.statusText = "Export init failed" }; return
+                }
+                export.outputURL = output.renderedContentURL
+                export.outputFileType = .mov
+                export.videoComposition = comp
+                let vol: Float = recipeSnap.videoMuted ? 0.0 : Float(recipeSnap.videoVolume)
+                if abs(vol - 1.0) > 0.01, let aTrack = avAsset.tracks(withMediaType: .audio).first {
+                    let params = AVMutableAudioMixInputParameters(track: aTrack)
+                    params.setVolume(vol, at: .zero)
+                    let mix = AVMutableAudioMix()
+                    mix.inputParameters = [params]
+                    export.audioMix = mix
+                }
+                let totalSec = CMTimeGetSeconds(avAsset.duration)
+                if totalSec.isFinite && totalSec > 0 && (recipeSnap.videoTrimStart > 0.001 || recipeSnap.videoTrimEnd < 0.999) {
+                    let sT = CMTime(seconds: totalSec * recipeSnap.videoTrimStart, preferredTimescale: 600)
+                    let eT = CMTime(seconds: totalSec * max(recipeSnap.videoTrimStart + 0.01, recipeSnap.videoTrimEnd), preferredTimescale: 600)
+                    export.timeRange = CMTimeRangeFromTimeToTime(start: sT, end: eT)
+                }
+                if abs(recipeSnap.videoSpeed - 1.0) > 0.01 {
+                    export.canPerformMultiplePassesOverSourceMediaData = true
+                }
+                export.exportAsynchronously {
+                    if export.status == .completed {
+                        PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest(for: asset).contentEditingOutput = output }) { ok, err in
+                            Task { @MainActor in self.isSaving = false; self.statusText = ok ? "Saved video to Apple Photos!" : "Error: \(err?.localizedDescription ?? "")" }
+                        }
+                    } else {
+                        Task { @MainActor in self.isSaving = false; self.statusText = "Video export error" }
+                    }
+                }
+            }
+            return
+        }
+        asset.requestContentEditingInput(with: req) { input, _ in
+            guard let input = input, let url = input.fullSizeImageURL else {
+                Task { @MainActor in self.isSaving = false; self.statusText = "Save failed" }; return
+            }
+            self.renderQueue.async {
+                guard let fullCI = self.loadSourceImage(from: effectiveURL ?? url, recipe: recipeSnap) else {
+                    Task { @MainActor in self.isSaving = false; self.statusText = "Save failed" }; return
+                }
+                var rendered = self.applyFilters(to: fullCI, recipe: recipeSnap, masterURL: effectiveURL ?? url, isExport: true)
+                if rendered.extent.origin != .zero && !rendered.extent.isInfinite {
+                    rendered = rendered.transformed(by: CGAffineTransform(translationX: -rendered.extent.origin.x, y: -rendered.extent.origin.y))
+                }
+                let output = PHContentEditingOutput(contentEditingInput: input)
+                // Omit PHAdjustmentData so Apple Photos enables native Revert to Original
+                do {
+                    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+                    try self.ciContext.writeJPEGRepresentation(of: rendered, to: output.renderedContentURL, colorSpace: cs, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95])
+                    PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest(for: asset).contentEditingOutput = output }) { ok, err in
+                        Task { @MainActor in
+                            self.isSaving = false
+                            if ok {
+                                if let live = self.previewImage {
+                                    GridThumbCache.shared.setObject(live, forKey: asset.localIdentifier as NSString)
+                                } else {
+                                    GridThumbCache.shared.removeObject(forKey: asset.localIdentifier as NSString)
+                                }
+                                try? FileManager.default.removeItem(at: GridThumbCache.diskURL(asset.localIdentifier))
+                                NotificationCenter.default.post(name: NSNotification.Name("RefreshAssetThumb"), object: asset.localIdentifier)
+                                self.statusText = "Saved to Apple Photos!"
+                            } else {
+                                self.statusText = "Error: \(err?.localizedDescription ?? "")"
+                            }
+                        }
+                    }
+                } catch { Task { @MainActor in self.isSaving = false; self.statusText = "Render error" } }
+            }
+        }
+    }
+}
+
+extension LibraryStore {
+    func setRating(_ stars: Int) {
+        let clamped = max(0, min(5, stars))
+        recipe.rating = clamped
+        recipe.isRejected = false
+        let ids = isAllSelected ? assets.map(\.localIdentifier) : (selectedAssetIDs.isEmpty ? (selectedAsset != nil ? [selectedAsset!.localIdentifier] : []) : Array(selectedAssetIDs))
+        for id in ids {
+            if clamped == 0 { assetRatingsCache.removeValue(forKey: id) }
+            else { assetRatingsCache[id] = clamped }
+            if id != selectedAsset?.localIdentifier {
+                var sRec = loadSidecar(for: id) ?? EditRecipe()
+                sRec.rating = clamped
+                sRec.isRejected = false
+                saveSidecar(for: id, overrideRecipe: sRec)
+            }
+        }
+        UserDefaults.standard.set(assetRatingsCache, forKey: "assetRatingsCache")
+        syncStarAlbums(for: ids, rating: clamped)
+        statusText = clamped == 0 ? "Rating cleared" : "Rated \(clamped) ★ (\(ids.count) photo(s))"
+        if autoSaveEnabled && !isLoadingAsset { scheduleAutoSave() }
+    }
+
+    func toggleReject() {
+        recipe.isRejected.toggle()
+        if recipe.isRejected {
+            recipe.rating = 0
+            let ids = isAllSelected ? assets.map(\.localIdentifier) : (selectedAssetIDs.isEmpty ? (selectedAsset != nil ? [selectedAsset!.localIdentifier] : []) : Array(selectedAssetIDs))
+            for id in ids { assetRatingsCache.removeValue(forKey: id) }
+            UserDefaults.standard.set(assetRatingsCache, forKey: "assetRatingsCache")
+            syncStarAlbums(for: ids, rating: 0)
+        }
+        statusText = recipe.isRejected ? "Marked Rejected (✕)" : "Unmarked Rejected"
+        if autoSaveEnabled && !isLoadingAsset { scheduleAutoSave() }
+    }
+
+    private func allUserAlbumsRecursively() -> [PHAssetCollection] {
+        var result: [PHAssetCollection] = []
+        func walk(_ list: PHFetchResult<PHCollection>) {
+            list.enumerateObjects { col, _, _ in
+                if let album = col as? PHAssetCollection {
+                    result.append(album)
+                } else if let folder = col as? PHCollectionList {
+                    walk(PHCollection.fetchCollections(in: folder, options: nil))
+                }
+            }
+        }
+        walk(PHCollection.fetchTopLevelUserCollections(with: nil))
+        return result
+    }
+
+    private func syncStarAlbums(for ids: [String], rating: Int) {
+        guard !ids.isEmpty else { return }
+        let starAlbums = [1: "★", 2: "★★", 3: "★★★", 4: "★★★★", 5: "★★★★★"]
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        var targets: [PHAsset] = []
+        fetched.enumerateObjects { a, _, _ in targets.append(a) }
+        guard !targets.isEmpty else { return }
+        let allAlbums = allUserAlbumsRecursively()
+        PHPhotoLibrary.shared().performChanges({
+            for (star, title) in starAlbums {
+                let matches = allAlbums.filter {
+                    ($0.localizedTitle ?? "").replacingOccurrences(of: " ", with: "") == title
+                }
+                if star == rating {
+                    if let col = matches.first, let req = PHAssetCollectionChangeRequest(for: col) {
+                        req.addAssets(targets as NSFastEnumeration)
+                    } else {
+                        let req = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: title)
+                        req.addAssets(targets as NSFastEnumeration)
+                    }
+                } else {
+                    for col in matches {
+                        if let req = PHAssetCollectionChangeRequest(for: col) {
+                            req.removeAssets(targets as NSFastEnumeration)
+                        }
+                    }
+                }
+            }
+        }) { ok, err in
+            DispatchQueue.main.async {
+                if let err = err {
+                    self.statusText = "Star album sync error: \(err.localizedDescription)"
+                } else if ok {
+                    self.loadAssets()
+                }
+            }
+        }
+    }
+
+    func toggleFavorite() {
+        let targets = assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        let list = targets.isEmpty ? (selectedAsset != nil ? [selectedAsset!] : []) : targets
+        guard let first = list.first else { return }
+        let newFav = !isAssetFavorite(first)
+        for a in list { favoriteOverrides[a.localIdentifier] = newFav }
+        let ids = list.map(\.localIdentifier)
+        PHPhotoLibrary.shared().performChanges({
+            for a in list { PHAssetChangeRequest(for: a).isFavorite = newFav }
+        }) { ok, _ in
+            Task { @MainActor in
+                if ok {
+                    let fresh = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+                    var map: [String: PHAsset] = [:]
+                    fresh.enumerateObjects { fa, _, _ in map[fa.localIdentifier] = fa }
+                    for i in self.assets.indices {
+                        if let fa = map[self.assets[i].localIdentifier] { self.assets[i] = fa }
+                    }
+                    if let cur = self.selectedAsset, let fa = map[cur.localIdentifier] { self.selectedAsset = fa }
+                    if self.selectedAlbumID == "SMART_FAVORITES" { self.loadAssets() }
+                    self.statusText = newFav ? "Marked Favorite ♥ (\(list.count) photo(s))" : "Removed Favorite (\(list.count) photo(s))"
+                }
+            }
+        }
+    }
+
+    func deleteSelectedAssets() {
+        let targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        let toDelete = targets.isEmpty ? (selectedAsset != nil ? [selectedAsset!] : []) : targets
+        guard !toDelete.isEmpty else { return }
+        let isTrash = (selectedAlbumID == "RECENTLY_DELETED")
+        let delIDs = toDelete.map(\.localIdentifier)
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.deleteAssets(toDelete as NSFastEnumeration)
+        }) { ok, err in
+            Task { @MainActor in
+                if ok {
+                    for id in delIDs {
+                        self.sidecarCache.removeValue(forKey: id)
+                        self.editedThumbnails.removeValue(forKey: id)
+                        self.assetRatingsCache.removeValue(forKey: id)
+                        GridThumbCache.shared.removeObject(forKey: id as NSString)
+                        try? FileManager.default.removeItem(at: GridThumbCache.diskURL(id))
+                        SidecarFileStore.delete(id)
+                    }
+                    UserDefaults.standard.set(self.assetRatingsCache, forKey: "assetRatingsCache")
+                    var tx = Transaction(); tx.disablesAnimations = true
+                    withTransaction(tx) { self.isAllSelected = false; self.selectedAssetIDs.removeAll() }
+                    self.loadAssets()
+                    self.statusText = isTrash ? "Permanently deleted \(toDelete.count) photo(s)" : "Moved \(toDelete.count) photo(s) to Trash"
+                } else {
+                    self.statusText = "Delete error: \(err?.localizedDescription ?? "Unknown")"
+                }
+            }
+        }
+    }
+
+    func emptyTrash() {
+        guard let trashCol = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: PHAssetCollectionSubtype(rawValue: 1000000201)!, options: nil).firstObject else { return }
+        let res = PHAsset.fetchAssets(in: trashCol, options: nil)
+        var allTrash: [PHAsset] = []
+        res.enumerateObjects { a, _, _ in allTrash.append(a) }
+        guard !allTrash.isEmpty else {
+            self.statusText = "Trash is already empty"
+            return
+        }
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.deleteAssets(allTrash as NSFastEnumeration)
+        }) { ok, err in
+            Task { @MainActor in
+                if ok {
+                    var tx = Transaction(); tx.disablesAnimations = true; withTransaction(tx) { self.selectedAssetIDs.removeAll() }
+                    self.selectedAsset = nil
+                    if self.selectedAlbumID == "RECENTLY_DELETED" { self.loadAssets() }
+                    self.statusText = "Emptied Trash (\(allTrash.count) photo(s) deleted)"
+                } else {
+                    self.statusText = "Empty Trash error: \(err?.localizedDescription ?? "Unknown")"
+                }
+            }
+        }
+    }
+
+    func removeSelectedFromCurrentAlbum() {
+        guard selectedAlbumID != "ALL_PHOTOS",
+              selectedAlbumID != "RECENTLY_DELETED",
+              !selectedAlbumID.hasPrefix("SMART_"),
+              let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [selectedAlbumID], options: nil).firstObject else { return }
+        let targets = assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        let toRemove = targets.isEmpty ? (selectedAsset != nil ? [selectedAsset!] : []) : targets
+        guard !toRemove.isEmpty else { return }
+        let removedIDs = toRemove.map(\.localIdentifier)
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetCollectionChangeRequest(for: album)?.removeAssets(toRemove as NSFastEnumeration)
+        }) { ok, err in
+            Task { @MainActor in
+                if ok {
+                    self.optimisticallyRemovedIDs.subtract(removedIDs)
+                    UserDefaults.standard.set(Array(self.optimisticallyRemovedIDs), forKey: "optimisticallyRemovedIDs")
+                    LibraryStore.cachedInAnyAlbumIDs = nil
+                    var tx = Transaction(); tx.disablesAnimations = true; withTransaction(tx) { self.selectedAssetIDs.removeAll() }
+                    self.loadAssets()
+                    self.statusText = "Removed \(toRemove.count) photo(s) from album"
+                } else {
+                    self.statusText = "Remove error: \(err?.localizedDescription ?? "Unknown")"
+                }
+            }
+        }
+    }
+    func deselectAllAssets() {
+        clearSelection()
+    }
+
+    var effectiveSelectedCount: Int { isAllSelected ? assets.count : selectedAssetIDs.count }
+
+    func selectAllAssets() {
+        var tx = Transaction(); tx.disablesAnimations = true
+        withTransaction(tx) {
+            isAllSelected = true
+            selectedAssetIDs.removeAll(keepingCapacity: true)
+        }
+        statusText = "\(assets.count) selected"
+    }
+    func pickHSLColor(at normPoint: CGPoint, isDragging: Bool = false) {
+        let clamped = CGPoint(x: max(0.0, min(1.0, normPoint.x)), y: max(0.0, min(1.0, normPoint.y)))
+        if !isDragging { self.isPickingHSLColor = false }
+        guard let src = cachedHeavyCI ?? proxyCIImage else { return }
+        let ext = src.extent; let w = ext.width, h = ext.height
+        let px = ext.origin.x + max(3, min(w - 4, clamped.x * w))
+        let py = ext.origin.y + max(3, min(h - 4, (1.0 - clamped.y) * h))
+        let avg = CIFilter.areaAverage(); avg.inputImage = src; avg.extent = CGRect(x: px - 3, y: py - 3, width: 7, height: 7)
+        guard let out = avg.outputImage else { return }
+        var pix: UInt32 = 0
+        self.ciContext.render(out, toBitmap: &pix, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        let r = Double(pix & 0xFF) / 255.0, g = Double((pix >> 8) & 0xFF) / 255.0, b = Double((pix >> 16) & 0xFF) / 255.0
+        let maxC = max(r, g, b), minC = min(r, g, b), delta = maxC - minC
+        var hue: Double = 0
+        if delta > 0.001 {
+            if maxC == r { hue = 60.0 * ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) }
+            else if maxC == g { hue = 60.0 * (((b - r) / delta) + 2.0) }
+            else { hue = 60.0 * (((r - g) / delta) + 4.0) }
+            if hue < 0 { hue += 360.0 }
+        }
+        let centers: [Double] = [0, 30, 60, 120, 180, 240, 280, 320]
+        let names = ["Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Magenta"]
+        var bestIdx = 0; var bestDist = 999.0
+        for i in 0..<8 {
+            var d = abs(hue - centers[i]); if d > 180.0 { d = 360.0 - d }
+            if d < bestDist { bestDist = d; bestIdx = i }
+        }
+        self.selectedHSLChannel = bestIdx
+        self.statusText = String(format: "HSL Picker: %@ (Hue %.0f°)", names[bestIdx], hue)
+    }
+    func pickTargetColor(at normPoint: CGPoint, isDragging: Bool = false) {
+        let clamped = CGPoint(x: max(0.0, min(1.0, normPoint.x)), y: max(0.0, min(1.0, normPoint.y)))
+        if !isDragging { self.isPickingTargetColor = false }
+        guard let src = cachedHeavyCI ?? proxyCIImage else { return }
+        let ext = src.extent; let w = ext.width, h = ext.height
+        let px = ext.origin.x + max(3, min(w - 4, clamped.x * w))
+        let py = ext.origin.y + max(3, min(h - 4, (1.0 - clamped.y) * h))
+        let avg = CIFilter.areaAverage(); avg.inputImage = src; avg.extent = CGRect(x: px - 3, y: py - 3, width: 7, height: 7)
+        guard let out = avg.outputImage else { return }
+        var pix: UInt32 = 0
+        self.ciContext.render(out, toBitmap: &pix, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        let r = Double(pix & 0xFF) / 255.0, g = Double((pix >> 8) & 0xFF) / 255.0, b = Double((pix >> 16) & 0xFF) / 255.0
+        let maxC = max(r, g, b), minC = min(r, g, b), delta = maxC - minC
+        var hue: Double = 0
+        if delta > 0.001 {
+            if maxC == r { hue = 60.0 * ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) }
+            else if maxC == g { hue = 60.0 * (((b - r) / delta) + 2.0) }
+            else { hue = 60.0 * (((r - g) / delta) + 4.0) }
+            if hue < 0 { hue += 360.0 }
+        }
+        if self.recipe.colorSlices.isEmpty { self.recipe.colorSlices = self.recipe.effectiveColorSlices }
+        let sIdx = min(max(0, self.selectedColorSliceIndex), self.recipe.colorSlices.count - 1)
+        self.recipe.colorSlices[sIdx].targetHue = hue / 360.0
+        if sIdx == 0 { self.recipe.skinTargetHue = hue / 360.0 }
+        self.renderPreview(isInteractive: isDragging)
+        self.statusText = String(format: L("Target Color: %.0f°"), hue)
+    }
+    func autoWhiteBalance() {
+        guard let src = cachedHeavyCI ?? proxyCIImage else { return }
+        statusText = "Stage 1/2: Analyzing neutral & skin tones..."
+        // Stage 1: Apple native neutral & face balance detection
+        let filters = src.autoAdjustmentFilters(options: [.enhance: true, .redEye: false])
+        var hasFaces = false
+        var targetX: Double = 6500.0
+        var targetY: Double = 0.0
+        for f in filters {
+            if f.name == "CIFaceBalance" { hasFaces = true }
+            if f.name == "CITemperatureAndTint", let vec = f.value(forKey: "inputTargetNeutral") as? CIVector, vec.count >= 2 {
+                targetX = Double(vec.x)
+                targetY = Double(vec.y)
+            }
+        }
+        // Stage 2: Conservative Kelvin & Tint update (preserves exposure/curves)
+        let wScale = hasFaces ? 0.42 : 0.72
+        let newTemp = max(3600.0, min(9200.0, 6500.0 + (6500.0 - targetX) * wScale)).rounded()
+        let newTint = max(-60.0, min(60.0, -targetY * wScale)).rounded()
+        recipe.warmth = newTemp
+        recipe.tint = newTint
+        renderPreview()
+        statusText = String(format: "2-Stage Auto WB [%@]: %.0fK, Tint %+.0f", hasFaces ? "Portrait" : "Scene", newTemp, newTint)
+    }
+
+    func pickWhiteBalance(at normPoint: CGPoint, isDragging: Bool = false) {
+        let clamped = CGPoint(x: max(0.0, min(1.0, normPoint.x)), y: max(0.0, min(1.0, normPoint.y)))
+        self.wbPinPoint = clamped
+        if !isDragging {
+            self.isPickingWhiteBalance = false
+        }
+        guard let src = cachedHeavyCI ?? proxyCIImage else { return }
+        let ext = src.extent
+        let w = ext.width, h = ext.height
+        let px = ext.origin.x + max(4, min(w - 5, clamped.x * w))
+        let py = ext.origin.y + max(4, min(h - 5, (1.0 - clamped.y) * h))
+        // Stage 1: Sample 9x9 patch & linearize sRGB -> linear light
+        let avg = CIFilter.areaAverage()
+        avg.inputImage = src
+        avg.extent = CGRect(x: px - 4, y: py - 4, width: 9, height: 9)
+        guard let out = avg.outputImage else { return }
+        var pix: UInt32 = 0
+        self.ciContext.render(out, toBitmap: &pix, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        let toLin: (Double) -> Double = { c in
+            let s = max(0.004, c / 255.0)
+            return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4)
+        }
+        let r = toLin(Double(pix & 0xFF))
+        let g = toLin(Double((pix >> 8) & 0xFF))
+        let b = toLin(Double((pix >> 16) & 0xFF))
+        // Stage 2: Chromaticity neutralization -> Kelvin & Tint
+        let rbRatio = log2(max(0.15, min(6.0, b / max(0.001, r))))
+        let mgRatio = log2(max(0.15, min(6.0, g / max(0.001, sqrt(r * b)))))
+        let skinTempBias = (wbPickerMode == 1) ? 550.0 : 0.0
+        let skinTintBias = (wbPickerMode == 1) ? 6.0 : 0.0
+        let newTemp = max(3000.0, min(10000.0, 6500.0 + rbRatio * 2400.0 + skinTempBias)).rounded()
+        let newTint = max(-100.0, min(100.0, mgRatio * 95.0 + skinTintBias)).rounded()
+        recipe.warmth = newTemp
+        recipe.tint = newTint
+        renderPreview(isInteractive: isDragging)
+        statusText = String(format: "WB Pin: %.0fK, Tint %.0f", newTemp, newTint)
+    }
+}
+
+extension LibraryStore {
+    func autoDetectDust(sensitivity: Double? = nil) {
+        let effectiveSens = sensitivity ?? dustSensitivity
+        var scanImage: NSImage? = previewImage
+        if scanImage == nil, let ci = proxyCIImage {
+            let srgb = ci.applyingFilter("CILinearToSRGBToneCurve")
+            let ext = srgb.extent
+            if ext.width > 64, ext.height > 64, let cg = ciContext.createCGImage(srgb, from: ext) {
+                scanImage = NSImage(cgImage: cg, size: NSSize(width: ext.width, height: ext.height))
+            }
+        }
+        if scanImage == nil { scanImage = originalImage }
+        guard let img = scanImage else { statusText = "No photo loaded"; return }
+
+        let aid = selectedAsset?.localIdentifier
+        dustProgress = 0.15
+        dustLabel = "Scanner billedet... 15%"
+        statusText = "Scanner for pletter (15%)..."
+
+        renderQueue.async {
+            DispatchQueue.main.async {
+                guard self.selectedAsset?.localIdentifier == aid else { return }
+                self.dustProgress = 0.45
+                self.dustLabel = "Analyzing dust & spots... 45%"
+                self.statusText = "Analyzing dust & spots (45%)..."
+            }
+            let detected = DustDetectorBridge.detectSensorDust(in: img, sensitivity: effectiveSens)
+            DispatchQueue.main.async {
+                guard self.selectedAsset?.localIdentifier == aid else { return }
+                self.dustProgress = 0.80
+                self.dustLabel = "Fjerner \(detected.count) pletter... 80%"
+                self.statusText = "Fjerner \(detected.count) pletter (80%)..."
+
+                var added = 0
+                for s in detected {
+                    let dup = self.recipe.spots.contains { hypot($0.targetX - s.targetX, $0.targetY - s.targetY) < max($0.radius, s.radius) }
+                    if !dup {
+                        self.recipe.spots.append(SpotHeal(targetX: s.targetX, targetY: s.targetY, sourceX: s.sourceX, sourceY: s.sourceY, radius: s.radius))
+                        added += 1
+                    }
+                }
+                self.renderPreview()
+                self.dustProgress = 1.0
+                self.dustLabel = "Done 100% — removed \(added) spots"
+                self.statusText = "100% — Auto-fjernede \(added) plet(ter) (\(self.recipe.spots.count) i alt)"
+                self.activeBrushTool = 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                    self.dustProgress = nil
+                }
+            }
+        }
+    }
+
+    func batchAutoDetectDust() {
+        let targets = assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        if targets.count <= 1 {
+            autoDetectDust()
+            return
+        }
+        let sens = dustSensitivity
+        statusText = "Batch scanning \(targets.count) photos for sensor dust..."
+        var totalSpots = 0
+        var cleanedPhotos = 0
+        let opts = PHImageRequestOptions()
+        opts.deliveryMode = .highQualityFormat
+        opts.isNetworkAccessAllowed = true
+        opts.resizeMode = .fast
+        for asset in targets {
+            let aid = asset.localIdentifier
+            var assetRecipe = loadSidecar(for: aid) ?? EditRecipe()
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1400, height: 1400), contentMode: .aspectFit, options: opts) { img, _ in
+                guard let img = img else { return }
+                Task { @MainActor in
+                    let detected = DustDetectorBridge.detectSensorDust(in: img, sensitivity: sens)
+                    var added = 0
+                    for s in detected {
+                        let dup = assetRecipe.spots.contains { hypot($0.targetX - s.targetX, $0.targetY - s.targetY) < max($0.radius, s.radius) }
+                        if !dup {
+                            assetRecipe.spots.append(SpotHeal(targetX: s.targetX, targetY: s.targetY, sourceX: s.sourceX, sourceY: s.sourceY, radius: s.radius))
+                            added += 1
+                        }
+                    }
+                    if added > 0 {
+                        totalSpots += added
+                        cleanedPhotos += 1
+                        self.saveSidecar(for: aid, overrideRecipe: assetRecipe)
+                        if aid == self.selectedAsset?.localIdentifier {
+                            self.recipe = assetRecipe
+                            self.renderPreview()
+                        }
+                    }
+                    self.statusText = "Batch Dust: healed \(totalSpots) spots across \(cleanedPhotos)/\(targets.count) photos"
+                }
+            }
+        }
+    }
+
+    func addSpotHeal(at normPt: CGPoint) {
+        let spot = SpotHeal(targetX: normPt.x, targetY: normPt.y, sourceX: normPt.x, sourceY: normPt.y, radius: max(0.008, brushRadius))
+        recipe.spots.append(spot)
+        renderPreview()
+        statusText = "Fjernede plet (\(recipe.spots.count) i alt)"
+    }
+
+    func appendBrushPoint(_ normPt: CGPoint, isNewStroke: Bool) {
+        if isNewStroke || recipe.strokes.isEmpty {
+            let s = BrushStroke(effect: selectedBrushEffect, points: [normPt], radius: brushRadius, strength: brushStrength)
+            recipe.strokes.append(s)
+        } else {
+            if let last = recipe.strokes.last?.points.last {
+                let dist = hypot(normPt.x - last.x, normPt.y - last.y)
+                if dist < brushRadius * 0.25 { return }
+            }
+            recipe.strokes[recipe.strokes.count - 1].points.append(normPt)
+        }
+        renderPreview()
+    }
+}
+
+extension LibraryStore {
+}
+
+
+final class VideoRecipeBox: @unchecked Sendable {
+    var recipe = EditRecipe()
+}
+
+extension LibraryStore {
+    nonisolated func applyVideoGeometry(to image: CIImage, recipe: EditRecipe) -> CIImage {
+        var img = image
+        if recipe.videoFlipH {
+            let ext = img.extent
+            let t = CGAffineTransform(translationX: ext.maxX + ext.minX, y: 0).scaledBy(x: -1, y: 1)
+            img = img.transformed(by: t)
+        }
+        if recipe.videoFlipV {
+            let ext = img.extent
+            let t = CGAffineTransform(translationX: 0, y: ext.maxY + ext.minY).scaledBy(x: 1, y: -1)
+            img = img.transformed(by: t)
+        }
+        let rot = ((recipe.videoRotation % 360) + 360) % 360
+        if rot != 0 {
+            let ext = img.extent
+            let rad = -CGFloat(rot) * .pi / 180.0
+            var t = CGAffineTransform(translationX: -ext.midX, y: -ext.midY)
+            t = t.rotated(by: rad)
+            img = img.transformed(by: t)
+            let newExt = img.extent
+            img = img.transformed(by: CGAffineTransform(translationX: -newExt.minX, y: -newExt.minY))
+        }
+        return img
+    }
+
+    nonisolated func makeVideoComposition(for avAsset: AVAsset, recipeBox: VideoRecipeBox) -> AVVideoComposition {
+        let rInit = recipeBox.recipe
+        let rotInit = ((rInit.videoRotation % 360) + 360) % 360
+        let swapDims = (rotInit == 90 || rotInit == 270)
+        var baseSize = CGSize(width: 1920, height: 1080)
+        if let track = avAsset.tracks(withMediaType: .video).first {
+            let tSize = track.naturalSize.applying(track.preferredTransform)
+            let w = abs(tSize.width), h = abs(tSize.height)
+            if w > 0 && h > 0 {
+                baseSize = swapDims ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+            }
+        }
+        let comp = AVMutableVideoComposition(asset: avAsset) { request in
+            let r = recipeBox.recipe
+            let geo = self.applyVideoGeometry(to: request.sourceImage, recipe: r)
+            let filtered = self.applyFastGPUStages(to: geo, recipe: r)
+            request.finish(with: filtered, context: self.ciContext)
+        }
+        comp.renderSize = baseSize
+        return comp
+    }
+
+    func setupVideoPlayer(with avAsset: AVAsset) {
+        currentVideoRecipeBox.recipe = self.recipe
+        let item = AVPlayerItem(asset: avAsset)
+        item.videoComposition = makeVideoComposition(for: avAsset, recipeBox: currentVideoRecipeBox)
+        let player = AVPlayer(playerItem: item)
+        self.videoPlayer = player
+        if recipe.videoTrimStart > 0.001 && videoDuration > 0 {
+            let t = CMTime(seconds: videoDuration * recipe.videoTrimStart, preferredTimescale: 600)
+            player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        player.volume = Float(recipe.videoVolume)
+        player.isMuted = recipe.videoMuted
+        player.play()
+        player.rate = Float(recipe.videoSpeed)
+    }
+
+    func updateVideoAudio() {
+        if let player = videoPlayer {
+            player.volume = Float(recipe.videoVolume)
+            player.isMuted = recipe.videoMuted
+        }
+        if autoSaveEnabled && !isLoadingAsset { scheduleAutoSave() }
+    }
+
+    nonisolated func makeAudioMix(for asset: AVAsset, recipe: EditRecipe) async -> AVAudioMix? {
+        let vol: Float = recipe.videoMuted ? 0.0 : Float(recipe.videoVolume)
+        guard abs(vol - 1.0) > 0.01 else { return nil }
+        guard let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first else { return nil }
+        let params = AVMutableAudioMixInputParameters(track: audioTrack)
+        params.setVolume(vol, at: .zero)
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [params]
+        return mix
+    }
+
+    func setVideoSpeed(_ speed: Double) {
+        recipe.videoSpeed = speed
+        if let player = videoPlayer, player.rate != 0 {
+            player.rate = Float(speed)
+        }
+        if autoSaveEnabled && !isLoadingAsset { scheduleAutoSave() }
+    }
+
+    func stepVideoFrame(by frames: Int) {
+        guard let player = videoPlayer else { return }
+        player.pause()
+        let fps: Double = 30.0
+        let delta = CMTime(seconds: Double(frames) / fps, preferredTimescale: 600)
+        let target = CMTimeAdd(player.currentTime(), delta)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+
+    func runVisualLookUp(ciImage: CIImage) {
+        self.visualLookupTags = []; self.visualLookupText = ""
+        let token = self.activeAssetToken
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
+            guard Thread.isMainThread || true else { return }
+            let classifyReq = VNClassifyImageRequest()
+            let animalReq = VNRecognizeAnimalsRequest()
+            let textReq = VNRecognizeTextRequest(); textReq.recognitionLevel = .fast
+            let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
+            try? handler.perform([animalReq, classifyReq, textReq])
+            var tags: [(String, String, Int)] = []
+            if let animals = animalReq.results {
+                for a in animals {
+                    for lbl in a.labels where lbl.confidence > 0.5 {
+                        tags.append((lbl.identifier.capitalized, "pawprint.fill", Int(lbl.confidence * 100)))
+                    }
+                }
+            }
+            if let obs = classifyReq.results {
+                for o in obs where o.confidence > 0.35 && tags.count < 5 {
+                    let clean = o.identifier.replacingOccurrences(of: "_", with: " ").capitalized
+                    if !tags.contains(where: { $0.0.caseInsensitiveCompare(clean) == .orderedSame }) {
+                        let ic = clean.range(of: "Dog|Cat|Bird|Animal|Pet|Horse", options: .regularExpression) != nil ? "pawprint.fill" : (clean.range(of: "Plant|Flower|Tree|Leaf", options: .regularExpression) != nil ? "leaf.fill" : (clean.range(of: "Building|Landmark|Tower|Castle|Church", options: .regularExpression) != nil ? "building.columns.fill" : "sparkles"))
+                        tags.append((clean, ic, Int(o.confidence * 100)))
+                    }
+                }
+            }
+            let lines = (textReq.results ?? []).compactMap { $0.topCandidates(1).first?.string }.prefix(4).joined(separator: " • ")
+            DispatchQueue.main.async {
+                guard token == self.activeAssetToken else { return }
+                self.visualLookupTags = tags
+                self.visualLookupText = lines
+            }
+        }
+    }
+
+    func exportEditedVideoToFile() {
+        guard let avAsset = currentVideoAVAsset else { statusText = "No video loaded"; return }
+        let recipeSnap = self.recipe
+        let panel = NSSavePanel()
+        panel.title = "Export Edited Video"
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie]
+        let baseName = (exifInfo.fileName as NSString).deletingPathExtension
+        panel.nameFieldStringValue = "\(baseName.isEmpty ? "Aperture_Video" : baseName)_Edited.mp4"
+
+        let acc = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 36))
+        let lbl = NSTextField(labelWithString: "Format:")
+        lbl.frame = NSRect(x: 8, y: 9, width: 55, height: 18)
+        let popup = NSPopUpButton(frame: NSRect(x: 66, y: 5, width: 260, height: 26), pullsDown: false)
+        for fmt in VideoExportFormat.allCases { popup.addItem(withTitle: fmt.rawValue) }
+        acc.addSubview(lbl); acc.addSubview(popup)
+        panel.accessoryView = acc
+
+        guard panel.runModal() == .OK, var destURL = panel.url else { return }
+        let chosenTitle = popup.titleOfSelectedItem ?? VideoExportFormat.h264.rawValue
+        let chosenFormat = VideoExportFormat(rawValue: chosenTitle) ?? .h264
+        let reqExt = (chosenFormat == .hevc4K || chosenFormat == .proRes422) ? "mov" : "mp4"
+        if destURL.pathExtension.lowercased() != reqExt {
+            destURL = destURL.deletingPathExtension().appendingPathExtension(reqExt)
+        }
+        try? FileManager.default.removeItem(at: destURL)
+
+        isSaving = true
+        statusText = "Exporting video..."
+        Task.detached(priority: .userInitiated) {
+            do {
+                let comp = AVMutableComposition()
+                let totalDur = avAsset.duration
+                let totalSec = CMTimeGetSeconds(totalDur)
+                let startSec = totalSec * max(0.0, recipeSnap.videoTrimStart)
+                let endSec = totalSec * min(1.0, max(recipeSnap.videoTrimStart + 0.01, recipeSnap.videoTrimEnd))
+                let trimRange = CMTimeRangeFromTimeToTime(
+                    start: CMTime(seconds: startSec, preferredTimescale: 600),
+                    end: CMTime(seconds: endSec, preferredTimescale: 600)
+                )
+
+                if let srcVideo = try await avAsset.loadTracks(withMediaType: .video).first,
+                   let dstVideo = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                    try dstVideo.insertTimeRange(trimRange, of: srcVideo, at: .zero)
+                    dstVideo.preferredTransform = try await srcVideo.load(.preferredTransform)
+                    if abs(recipeSnap.videoSpeed - 1.0) > 0.01 {
+                        let scaledDur = CMTimeMultiplyByFloat64(trimRange.duration, multiplier: 1.0 / recipeSnap.videoSpeed)
+                        dstVideo.scaleTimeRange(CMTimeRange(start: .zero, duration: trimRange.duration), toDuration: scaledDur)
+                    }
+                }
+
+                if let srcAudio = try await avAsset.loadTracks(withMediaType: .audio).first,
+                   let dstAudio = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                    try dstAudio.insertTimeRange(trimRange, of: srcAudio, at: .zero)
+                    if abs(recipeSnap.videoSpeed - 1.0) > 0.01 {
+                        let scaledDur = CMTimeMultiplyByFloat64(trimRange.duration, multiplier: 1.0 / recipeSnap.videoSpeed)
+                        dstAudio.scaleTimeRange(CMTimeRange(start: .zero, duration: trimRange.duration), toDuration: scaledDur)
+                    }
+                }
+
+                let box = VideoRecipeBox(); box.recipe = recipeSnap
+                let videoComp = self.makeVideoComposition(for: comp, recipeBox: box)
+
+                let presetName: String
+                let fileType: AVFileType
+                switch chosenFormat {
+                case .h264:
+                    presetName = AVAssetExportPresetHighestQuality
+                    fileType = .mp4
+                case .hevc:
+                    presetName = AVAssetExportPresetHEVCHighestQuality
+                    fileType = .mp4
+                case .hevc4K:
+                    presetName = AVAssetExportPresetHEVC3840x2160
+                    fileType = .mov
+                case .proRes422:
+                    presetName = AVAssetExportPresetAppleProRes422LPCM
+                    fileType = .mov
+                }
+                guard let export = AVAssetExportSession(asset: comp, presetName: presetName) else {
+                    await MainActor.run { self.isSaving = false; self.statusText = "Export session failed" }
+                    return
+                }
+                export.outputURL = destURL
+                export.outputFileType = fileType
+                export.videoComposition = videoComp
+                export.audioMix = await self.makeAudioMix(for: comp, recipe: recipeSnap)
+                await export.export()
+
+                await MainActor.run {
+                    self.isSaving = false
+                    if export.status == .completed {
+                        self.statusText = "Exported \(destURL.lastPathComponent)!"
+                    } else {
+                        self.statusText = "Export failed: \(export.error?.localizedDescription ?? "Unknown")"
+                    }
+                }
+            } catch {
+                await MainActor.run { self.isSaving = false; self.statusText = "Export error: \(error.localizedDescription)" }
+            }
+        }
+    }
+
+
+    func extractCurrentVideoFrameCI() -> CIImage? {
+        guard let player = videoPlayer, let avAsset = currentVideoAVAsset else { return nil }
+        let currentTime = player.currentTime()
+        let gen = AVAssetImageGenerator(asset: avAsset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        guard let cg = try? gen.copyCGImage(at: currentTime, actualTime: nil) else { return nil }
+        let ci = CIImage(cgImage: cg)
+        return applyFastGPUStages(to: applyVideoGeometry(to: ci, recipe: self.recipe), recipe: self.recipe)
+    }
+
+    func copyCurrentVideoFrameToClipboard() {
+        statusText = "Capturing frame..."
+        let recipeSnap = self.recipe
+        guard let player = videoPlayer, let avAsset = currentVideoAVAsset else { return }
+        let currentTime = player.currentTime()
+        renderQueue.async {
+            let gen = AVAssetImageGenerator(asset: avAsset)
+            gen.appliesPreferredTrackTransform = true
+            gen.requestedTimeToleranceBefore = .zero
+            gen.requestedTimeToleranceAfter = .zero
+            guard let cg = try? gen.copyCGImage(at: currentTime, actualTime: nil) else {
+                Task { @MainActor in self.statusText = "Could not grab video frame" }
+                return
+            }
+            let filtered = self.applyFastGPUStages(to: self.applyVideoGeometry(to: CIImage(cgImage: cg), recipe: recipeSnap), recipe: recipeSnap)
+            guard let outCG = self.ciContext.createCGImage(filtered, from: filtered.extent) else { return }
+            let nsImg = NSImage(cgImage: outCG, size: NSSize(width: outCG.width, height: outCG.height))
+            Task { @MainActor in
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([nsImg])
+                self.statusText = "Copied video frame (\(outCG.width)×\(outCG.height)) to Clipboard!"
+            }
+        }
+    }
+
+    func saveCurrentVideoFrameToLibrary() {
+        statusText = "Saving frame to Apple Photos..."
+        let recipeSnap = self.recipe
+        let currentAlbumID = self.selectedAlbumID
+        guard let player = videoPlayer, let avAsset = currentVideoAVAsset else { return }
+        player.pause()
+        let currentTime = player.currentTime()
+        renderQueue.async {
+            let gen = AVAssetImageGenerator(asset: avAsset)
+            gen.appliesPreferredTrackTransform = true
+            gen.requestedTimeToleranceBefore = .zero
+            gen.requestedTimeToleranceAfter = .zero
+            guard let cg = try? gen.copyCGImage(at: currentTime, actualTime: nil) else {
+                Task { @MainActor in self.statusText = "Could not grab video frame" }
+                return
+            }
+            let filtered = self.applyFastGPUStages(to: self.applyVideoGeometry(to: CIImage(cgImage: cg), recipe: recipeSnap), recipe: recipeSnap)
+            let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("ApertureFrame_\(UUID().uuidString).jpg")
+            do {
+                try self.ciContext.writeJPEGRepresentation(of: filtered, to: tmpURL, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95])
+                var createdLocalID: String?
+                PHPhotoLibrary.shared().performChanges({
+                    let req = PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: tmpURL)
+                    if let placeholder = req?.placeholderForCreatedAsset {
+                        createdLocalID = placeholder.localIdentifier
+                        if !currentAlbumID.isEmpty && currentAlbumID != "ALL_PHOTOS" && !currentAlbumID.hasPrefix("SMART_") && !currentAlbumID.hasPrefix("MEDIA_") && !currentAlbumID.hasPrefix("OTHER_") {
+                            if let album = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [currentAlbumID], options: nil).firstObject,
+                               let albumReq = PHAssetCollectionChangeRequest(for: album) {
+                                albumReq.addAssets([placeholder] as NSFastEnumeration)
+                            }
+                        }
+                    }
+                }) { ok, err in
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    Task { @MainActor in
+                        if ok {
+                            if let lid = createdLocalID,
+                               let newAsset = PHAsset.fetchAssets(withLocalIdentifiers: [lid], options: nil).firstObject {
+                                self.assets.insert(newAsset, at: 0)
+                            }
+                            self.statusText = "Saved still frame to Library!"
+                        } else {
+                            self.statusText = "Frame save error: \(err?.localizedDescription ?? "")"
+                        }
+                    }
+                }
+            } catch {
+                Task { @MainActor in self.statusText = "Frame encode error" }
+            }
+        }
+    }
+
+    func seekVideo(toNormalized norm: Double) {
+        guard let player = videoPlayer, videoDuration > 0 else { return }
+        let clamped = max(0.0, min(1.0, norm))
+        let t = CMTime(seconds: videoDuration * clamped, preferredTimescale: 600)
+        player.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+}
+
+
+enum ApertureExportFormat: String, CaseIterable, Identifiable {
+    case jpeg = "JPG"
+    case tiff = "TIFF (16-bit)"
+    case png = "PNG"
+    var id: String { rawValue }
+    var fileExtension: String {
+        switch self {
+        case .jpeg: return "jpg"
+        case .tiff: return "tif"
+        case .png: return "png"
+        }
+    }
+}
+
+final class ExportAccessoryController: NSObject {
+    let popup = NSPopUpButton(frame: NSRect(x: 68, y: 38, width: 150, height: 24), pullsDown: false)
+    let qualitySlider = NSSlider(value: 0.92, minValue: 0.70, maxValue: 1.0, target: nil, action: nil)
+    let qualityLabel = NSTextField(labelWithString: "92%")
+    let p3Check = NSButton(checkboxWithTitle: "Display P3", target: nil, action: nil)
+    weak var savePanel: NSSavePanel?
+    var baseStem: String = "Export"
+
+    init(savePanel: NSSavePanel?, baseStem: String) {
+        self.savePanel = savePanel
+        self.baseStem = baseStem
+        GridThumbCache.shared.countLimit = 1500
+        super.init()
+        for fmt in ApertureExportFormat.allCases {
+        popup.addItem(withTitle: fmt.rawValue) }
+        popup.target = self
+        popup.action = #selector(formatChanged)
+        qualitySlider.frame = NSRect(x: 280, y: 40, width: 95, height: 20)
+        qualitySlider.target = self
+        qualitySlider.action = #selector(qualityChanged)
+        qualityLabel.frame = NSRect(x: 380, y: 41, width: 42, height: 18)
+        qualityLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        p3Check.frame = NSRect(x: 68, y: 8, width: 120, height: 20)
+        p3Check.state = .on
+    }
+
+    var selectedFormat: ApertureExportFormat {
+        ApertureExportFormat.allCases[max(0, popup.indexOfSelectedItem)]
+    }
+
+    @objc func formatChanged() {
+        let isJpg = (selectedFormat == .jpeg)
+        qualitySlider.isEnabled = isJpg
+        qualityLabel.alphaValue = isJpg ? 1.0 : 0.4
+        if let sp = savePanel {
+            let cur = (sp.nameFieldStringValue as NSString).deletingPathExtension
+            let stem = cur.isEmpty ? baseStem : cur
+            sp.nameFieldStringValue = "\(stem).\(selectedFormat.fileExtension)"
+        }
+    }
+
+    @objc func qualityChanged() {
+        qualityLabel.stringValue = "\(Int((qualitySlider.doubleValue * 100).rounded()))%"
+    }
+
+    func makeView() -> NSView {
+        let v = NSView(frame: NSRect(x: 0, y: 0, width: 435, height: 70))
+        let l1 = NSTextField(labelWithString: "Format:")
+        l1.frame = NSRect(x: 10, y: 41, width: 55, height: 18)
+        let l2 = NSTextField(labelWithString: "Quality:")
+        l2.frame = NSRect(x: 226, y: 41, width: 52, height: 18)
+        v.addSubview(l1); v.addSubview(popup); v.addSubview(l2); v.addSubview(qualitySlider); v.addSubview(qualityLabel); v.addSubview(p3Check)
+        return v
+    }
+}
+
+extension LibraryStore {
+    func showExportDialog() {
+        let targets = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        let list = targets.isEmpty ? (selectedAsset.map { [$0] } ?? []) : targets
+        guard !list.isEmpty else { statusText = "Select a photo first to export"; return }
+
+        NSApp.activate(ignoringOtherApps: true)
+        if list.count == 1, let single = list.first {
+            let panel = NSSavePanel()
+            panel.title = "Export Edited Photo"
+            panel.prompt = "Export"
+            let rawName = self.customDisplayName(for: single).replacingOccurrences(of: "/", with: "-")
+            let stem = (rawName as NSString).deletingPathExtension
+            let cleanStem = stem.isEmpty ? "Aperture_Export" : stem
+            panel.nameFieldStringValue = "\(cleanStem).jpg"
+            let acc = ExportAccessoryController(savePanel: panel, baseStem: cleanStem)
+            panel.accessoryView = acc.makeView()
+
+            let response = panel.runModal()
+            guard response == .OK, let destURL = panel.url else { return }
+            let fmt = acc.selectedFormat
+            let q = acc.qualitySlider.doubleValue
+            let cs = (acc.p3Check.state == .on)
+                ? (CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB())
+                : (CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB())
+            if single.localIdentifier == self.selectedAsset?.localIdentifier { self.saveSidecar(for: single.localIdentifier) }
+            let activeRec = (single.localIdentifier == self.selectedAsset?.localIdentifier) ? self.recipe : (self.loadSidecar(for: single.localIdentifier) ?? EditRecipe())
+            self.exportProgress = 0.15
+            self.statusText = "Exporting \(destURL.lastPathComponent)..."
+            self.renderAndWriteAsset(single, recipe: activeRec, to: destURL, format: fmt, jpegQuality: q, colorSpace: cs) { ok in
+                Task { @MainActor in
+                    self.exportProgress = 1.0
+                    self.statusText = ok ? "Exported \(destURL.lastPathComponent)" : "Export failed"
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    self.exportProgress = nil
+                }
+            }
+        } else {
+            let panel = NSOpenPanel()
+            panel.title = "Choose Folder to Export \(list.count) Edited Photos"
+            panel.prompt = "Export Here"
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.canCreateDirectories = true
+            let acc = ExportAccessoryController(savePanel: nil, baseStem: "Photo")
+            panel.accessoryView = acc.makeView()
+
+            let response = panel.runModal()
+            guard response == .OK, let folderURL = panel.url else { return }
+            let fmt = acc.selectedFormat
+            let q = acc.qualitySlider.doubleValue
+            let cs = (acc.p3Check.state == .on)
+                ? (CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB())
+                : (CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB())
+            let ext = fmt.fileExtension
+            self.exportProgress = 0.0
+            self.statusText = "Batch exporting \(list.count) photos as \(fmt.rawValue)..."
+            Task {
+                var exported = 0
+                for (idx, asset) in list.enumerated() {
+                    await MainActor.run { self.exportProgress = Double(idx) / Double(max(1, list.count)) }
+                    let rawName = self.customDisplayName(for: asset).replacingOccurrences(of: "/", with: "-")
+                    let stem = (rawName as NSString).deletingPathExtension
+                    let destURL = folderURL.appendingPathComponent("\(stem.isEmpty ? "Photo" : stem).\(ext)")
+                    let rec = (asset.localIdentifier == self.selectedAsset?.localIdentifier) ? self.recipe : (self.loadSidecar(for: asset.localIdentifier) ?? EditRecipe())
+                    let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                        self.renderAndWriteAsset(asset, recipe: rec, to: destURL, format: fmt, jpegQuality: q, colorSpace: cs) { success in
+                            cont.resume(returning: success)
+                        }
+                    }
+                    if ok { exported += 1 }
+                }
+                await MainActor.run {
+                    self.exportProgress = 1.0
+                    self.statusText = "Exported \(exported)/\(list.count) photos as \(fmt.rawValue)"
+                }
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                await MainActor.run { self.exportProgress = nil }
+            }
+        }
+    }
+
+    private func renderAndWriteAsset(_ asset: PHAsset, recipe: EditRecipe, to url: URL, format: ApertureExportFormat, jpegQuality: Double, colorSpace: CGColorSpace, completion: @escaping @Sendable (Bool) -> Void) {
+        let effectiveURL = self.rawForgeOverrides[asset.localIdentifier]
+        let isCurrent = (asset.localIdentifier == self.selectedAsset?.localIdentifier)
+        let req = PHContentEditingInputRequestOptions()
+        req.isNetworkAccessAllowed = true
+        req.canHandleAdjustmentData = { $0.formatIdentifier == "com.local.ApertureStudio" }
+        asset.requestContentEditingInput(with: req) { input, _ in
+            guard let input = input, let masterURL = input.fullSizeImageURL else {
+                completion(false); return
+            }
+            var finalRecipe = recipe
+            if !isCurrent && finalRecipe == EditRecipe(), let adj = input.adjustmentData, adj.formatIdentifier == "com.local.ApertureStudio",
+               let decoded = try? JSONDecoder().decode(EditRecipe.self, from: adj.data) {
+                finalRecipe = decoded
+            }
+            self.renderQueue.async {
+                guard let fullCI = self.loadSourceImage(from: effectiveURL ?? masterURL, recipe: finalRecipe) else {
+                    completion(false); return
+                }
+                DispatchQueue.main.async { self.isRenderingExport = true }; defer { DispatchQueue.main.async { self.isRenderingExport = false } }
+                let rendered = self.applyFilters(to: fullCI, recipe: finalRecipe, masterURL: effectiveURL ?? masterURL, isExport: true)
+                let outExt = rendered.extent.integral
+                let safeRendered = rendered.cropped(to: outExt)
+                do {
+                    switch format {
+                    case .jpeg:
+                        try self.ciContext.writeJPEGRepresentation(of: safeRendered, to: url, colorSpace: colorSpace, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: jpegQuality])
+                    case .tiff:
+                        try self.ciContext.writeTIFFRepresentation(of: safeRendered, to: url, format: .RGBA16, colorSpace: colorSpace, options: [:])
+                    case .png:
+                        try self.ciContext.writePNGRepresentation(of: safeRendered, to: url, format: .RGBA8, colorSpace: colorSpace, options: [:])
+                    }
+                    completion(true)
+                } catch {
+                    if let cg = self.ciContext.createCGImage(safeRendered, from: outExt, format: .RGBA8, colorSpace: colorSpace),
+                       let dest = CGImageDestinationCreateWithURL(url as CFURL, (format == .jpeg ? UTType.jpeg.identifier : (format == .tiff ? UTType.tiff.identifier : UTType.png.identifier)) as CFString, 1, nil) {
+                        let props: [CFString: Any] = (format == .jpeg) ? [kCGImageDestinationLossyCompressionQuality: jpegQuality] : [:]
+                        CGImageDestinationAddImage(dest, cg, props as CFDictionary)
+                        if CGImageDestinationFinalize(dest) {
+                            completion(true)
+                            return
+                        }
+                    }
+                    let msg = String(describing: error)
+                    Task { @MainActor in self.statusText = msg }
+                    completion(false)
+                }
+            }
+        }
+    }
+}
+
+extension LibraryStore {
+    func copyAdjustments() {
+        if let asset = selectedAsset { liftFromAsset(asset) }
+    }
+
+    func pasteAdjustments() {
+        stampToSelectedAssets()
+    }
+
+    func setSelectedAsWallpaper() {
+        guard let asset = selectedAsset else { return }
+        let opts = PHImageRequestOptions()
+        opts.deliveryMode = .highQualityFormat
+        opts.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(for: asset, targetSize: PHImageManagerMaximumSize, contentMode: .aspectFit, options: opts) { img, _ in
+            guard let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                  let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.95]) else { return }
+            let out = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first!.appendingPathComponent("ApertureStudio_Wallpaper_\(Int(Date().timeIntervalSince1970)).jpg")
+            try? jpg.write(to: out)
+            DispatchQueue.main.async {
+                if let screen = NSScreen.main {
+                    try? NSWorkspace.shared.setDesktopImageURL(out, for: screen, options: [:])
+                    self.statusText = "Skrivebordsbaggrund opdateret"
+                }
+            }
+        }
+    }
+
+    func duplicateSelectedAsset() {
+        guard let asset = selectedAsset else { return }
+        let opts = PHImageRequestOptions(); opts.deliveryMode = .highQualityFormat; opts.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(for: asset, targetSize: PHImageManagerMaximumSize, contentMode: .aspectFit, options: opts) { img, _ in
+            guard let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+                  let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.96]) else { return }
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dup_\(UUID().uuidString).jpg")
+            try? jpg.write(to: tmp)
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetCreationRequest.creationRequestForAssetFromImage(atFileURL: tmp)
+            }) { ok, _ in
+                try? FileManager.default.removeItem(at: tmp)
+                DispatchQueue.main.async {
+                    if ok { self.loadAssets(); self.statusText = "Photo duplicated in library" }
+                }
+            }
+        }
+    }
+
+    func deleteSelectedFromApplePhotos() {
+        let ids = isAllSelected ? assets.map(\.localIdentifier) : (selectedAssetIDs.isEmpty ? (selectedAsset != nil ? [selectedAsset!.localIdentifier] : []) : Array(selectedAssetIDs))
+        guard !ids.isEmpty else { return }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        PHPhotoLibrary.shared().performChanges({
+            PHAssetChangeRequest.deleteAssets(fetched)
+        }) { ok, _ in
+            DispatchQueue.main.async {
+                if ok {
+                    self.selectedAssetIDs.removeAll()
+                    self.loadAssets()
+                    self.statusText = "Moved to Recently Deleted in iCloud Photos"
+                }
+            }
+        }
+    }
+}
+
+extension LibraryStore {
+    func shareSelectedAsset() {
+        guard let asset = selectedAsset else { return }
+        if let edited = previewImage {
+            guard let win = NSApp.keyWindow, let view = win.contentView else { return }
+            let picker = NSSharingServicePicker(items: [edited])
+            picker.show(relativeTo: NSRect(x: view.bounds.midX - 60, y: view.bounds.height - 60, width: 120, height: 30), of: view, preferredEdge: .minY)
+            return
+        }
+        let opts = PHImageRequestOptions(); opts.deliveryMode = .highQualityFormat; opts.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 2400, height: 2400), contentMode: .aspectFit, options: opts) { img, _ in
+            guard let img else { return }
+            DispatchQueue.main.async {
+                guard let win = NSApp.keyWindow, let view = win.contentView else { return }
+                let picker = NSSharingServicePicker(items: [img])
+                picker.show(relativeTo: NSRect(x: view.bounds.midX - 60, y: view.bounds.height - 60, width: 120, height: 30), of: view, preferredEdge: .minY)
+            }
+        }
+    }
+}
+
+extension LibraryStore {
+    func rotate90CCW() {
+        var next = recipe.straightenAngle - 90.0
+        if next <= -180.0 { next += 360.0 }
+        recipe.straightenAngle = next
+        if recipe.cropW < 0.999 || recipe.cropH < 0.999 {
+            let ox = recipe.cropX, oy = recipe.cropY, ow = recipe.cropW, oh = recipe.cropH
+            recipe.cropX = oy; recipe.cropY = max(0.0, 1.0 - ox - ow); recipe.cropW = oh; recipe.cropH = ow
+        }
+        renderPreview()
+        if autoSaveEnabled { scheduleAutoSave() }
+        statusText = "Roteret 90° (⌘R)"
+    }
+
+    func flipHorizontal() {
+        recipe.flipH.toggle()
+        renderPreview()
+        if autoSaveEnabled { scheduleAutoSave() }
+        statusText = recipe.flipH ? "Spejlvendt vandret" : "Normal orientering"
+    }
+
+    func applyAspectCrop(ratio: Double?) {
+        recipe.cropZoom = 1.0
+        guard let ratio else {
+            recipe.cropX = 0.0; recipe.cropY = 0.0; recipe.cropW = 1.0; recipe.cropH = 1.0
+            recipe.straightenAngle = 0.0
+            renderPreview()
+            if autoSaveEnabled { scheduleAutoSave() }
+            statusText = "Crop reset"
+            return
+        }
+        let rw = Double(proxyCIImage?.extent.width ?? 4.0), rh = Double(proxyCIImage?.extent.height ?? 3.0)
+        let q = abs(abs(recipe.straightenAngle).truncatingRemainder(dividingBy: 180.0) - 90.0) < 0.5
+        let imgW = q ? rh : rw, imgH = q ? rw : rh
+        let imgAspect = imgW / max(1.0, imgH)
+        if imgAspect > ratio {
+            let w = max(0.05, min(1.0, ratio / imgAspect))
+            recipe.cropW = w; recipe.cropH = 1.0; recipe.cropX = (1.0 - w) * 0.5; recipe.cropY = 0.0
+        } else {
+            let h = max(0.05, min(1.0, imgAspect / ratio))
+            recipe.cropW = 1.0; recipe.cropH = h; recipe.cropX = 0.0; recipe.cropY = (1.0 - h) * 0.5
+        }
+        renderPreview()
+        if autoSaveEnabled { scheduleAutoSave() }
+        statusText = String(format: "Cropped to %.2f:1", ratio)
+    }
+}
+
+extension LibraryStore {
+    func copyLiveTextFromSelected() {
+        guard let ci = proxyCIImage else { return }
+        let handler = VNImageRequestHandler(ciImage: ci, options: [:])
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? handler.perform([req])
+            let lines = (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            let text = lines.joined(separator: "\n")
+            DispatchQueue.main.async {
+                if text.isEmpty {
+                    self.statusText = "No text found in photo"
+                } else {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    self.statusText = "Live Text kopieret (\(lines.count) linjer)"
+                }
+            }
+        }
+    }
+}
+
+extension LibraryStore {
+    func exportUnmodifiedOriginal() {
+        guard let asset = selectedAsset else { return }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let res = resources.first(where: { $0.type == .fullSizePhoto || $0.type == .photo || $0.type == .video }) ?? resources.first else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = res.originalFilename
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        try? FileManager.default.removeItem(at: dest)
+        let opts = PHAssetResourceRequestOptions()
+        opts.isNetworkAccessAllowed = true
+        PHAssetResourceManager.default().writeData(for: res, toFile: dest, options: opts) { err in
+            DispatchQueue.main.async {
+                self.statusText = err == nil ? "Exported unmodified original: \(res.originalFilename)" : "Export error"
+            }
+        }
+    }
+
+    func printSelectedImage() {
+        guard let img = previewImage ?? originalImage else {
+            statusText = "Select a photo first to print"
+            return
+        }
+        let iv = NSImageView(frame: NSRect(x: 0, y: 0, width: img.size.width, height: img.size.height))
+        iv.image = img
+        iv.imageScaling = .scaleProportionallyUpOrDown
+        let op = NSPrintOperation(view: iv)
+        op.showsPrintPanel = true
+        op.run()
+    }
+}
+
+extension LibraryStore {
+    func shiftDateForSelectedAssets(hours: Double) {
+        let ids = isAllSelected ? assets.map(\.localIdentifier) : (selectedAssetIDs.isEmpty ? (selectedAsset != nil ? [selectedAsset!.localIdentifier] : []) : Array(selectedAssetIDs))
+        guard !ids.isEmpty else { return }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+        PHPhotoLibrary.shared().performChanges({
+            fetched.enumerateObjects { asset, _, _ in
+                if let orig = asset.creationDate {
+                    let req = PHAssetChangeRequest(for: asset)
+                    req.creationDate = orig.addingTimeInterval(hours * 3600.0)
+                }
+            }
+        }) { ok, _ in
+            DispatchQueue.main.async {
+                if ok {
+                    self.loadAssets()
+                    self.statusText = String(format: "Adjusted date by %+.1f hours on \(ids.count) photo(s)", hours)
+                }
+            }
+        }
+    }
+
+    func assignLocationByPlaceName(_ placeQuery: String) {
+        let trimmed = placeQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let ids = isAllSelected ? assets.map(\.localIdentifier) : (selectedAssetIDs.isEmpty ? (selectedAsset != nil ? [selectedAsset!.localIdentifier] : []) : Array(selectedAssetIDs))
+        guard !ids.isEmpty else { return }
+        CLGeocoder().geocodeAddressString(trimmed) { placemarks, _ in
+            guard let loc = placemarks?.first?.location else {
+                DispatchQueue.main.async { self.statusText = "Could not find location: \(trimmed)" }
+                return
+            }
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
+            PHPhotoLibrary.shared().performChanges({
+                fetched.enumerateObjects { asset, _, _ in
+                    let req = PHAssetChangeRequest(for: asset)
+                    req.location = loc
+                }
+            }) { ok, _ in
+                DispatchQueue.main.async {
+                    if ok {
+                        self.loadAssets()
+                        GeolocationCache.shared.invalidate()
+                        self.statusText = "Set GPS location to \(trimmed) on \(ids.count) photo(s)"
+                    }
+                }
+            }
+        }
+    }
+
+    func findAndSelectDuplicates() {
+        var seen: [String: PHAsset] = [:]
+        var dupIDs: Set<String> = []
+        for a in assets {
+            let ts = Int(a.creationDate?.timeIntervalSince1970 ?? 0)
+            if a.representsBurst { continue }
+            let fn = (a.value(forKey: "filename") as? String) ?? ""
+            let key = "\(ts)_\(a.pixelWidth)x\(a.pixelHeight)_\(fn)"
+            if ts > 0 {
+                if let first = seen[key] {
+                    let keepFirst = (first.pixelWidth * first.pixelHeight) >= (a.pixelWidth * a.pixelHeight)
+                    dupIDs.insert(keepFirst ? a.localIdentifier : first.localIdentifier)
+                } else {
+                    seen[key] = a
+                }
+            }
+        }
+        selectedAssetIDs = dupIDs
+        statusText = dupIDs.isEmpty ? "No exact duplicates found" : "Selected \(dupIDs.count) duplicate(s) — press ⌘⌫ to clean up"
+    }
+
+    func exportSelectedWithWatermark(_ text: String, opacity: Double = 0.75) {
+        guard let img = previewImage ?? originalImage else { return }
+        let size = img.size
+        let out = NSImage(size: size)
+        out.lockFocus()
+        img.draw(in: NSRect(origin: .zero, size: size))
+        let fontSize = max(22, size.width * 0.028)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .foregroundColor: NSColor.white.withAlphaComponent(opacity)
+        ]
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let tSize = attrStr.size()
+        let pad = fontSize * 0.8
+        attrStr.draw(at: NSPoint(x: size.width - tSize.width - pad, y: pad))
+        out.unlockFocus()
+
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Watermark_Export.jpg"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let tiff = out.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.94]) else { return }
+        try? jpg.write(to: url)
+        statusText = "Exported with watermark to \(url.lastPathComponent)"
+    }
+}
+
+extension LibraryStore {
+    func applyLensCorrectionToSelection(enable: Bool) {
+        var targets: [PHAsset] = isAllSelected ? assets : assets.filter { selectedAssetIDs.contains($0.localIdentifier) }
+        if targets.isEmpty, let sel = selectedAsset { targets = [sel] }
+        targets = targets.filter { $0.mediaType == .image }
+        guard !targets.isEmpty else { statusText = "No photos selected"; return }
+
+        var updated: [(asset: PHAsset, recipe: EditRecipe, source: URL?)] = []
+        for asset in targets {
+            let aid = asset.localIdentifier
+            let isCurrent = (aid == selectedAsset?.localIdentifier)
+            var rec = isCurrent ? recipe : (loadSidecar(for: aid) ?? EditRecipe())
+            if enable { rec.manualLens = nil; rec.lensCorrection = 1.0 } else { rec.lensCorrection = 0 }
+            if isCurrent { recipe = rec; lastHeavyKey = "" }
+            saveSidecar(for: aid, overrideRecipe: rec)
+            updated.append((asset, rec, rawForgeOverrides[aid]))
+        }
+        if selectedAsset != nil { renderPreview() }
+
+        let total = updated.count
+        statusText = "Lens correction: opdaterer previews (0/\(total))..."
+
+        Task.detached(priority: .userInitiated) {
+            for (i, item) in updated.enumerated() {
+                let aid = item.asset.localIdentifier
+                guard let masterURL = await self.lensMasterURL(for: item.asset) else { continue }
+                let srcURL = item.source ?? masterURL
+                guard let full = self.loadSourceImage(from: srcURL, recipe: item.recipe) else { continue }
+
+                let longSide = max(full.extent.width, full.extent.height)
+                let s = min(1.0, 900.0 / max(1.0, longSide))
+                var small = s < 1.0 ? full.transformed(by: CGAffineTransform(scaleX: s, y: s)) : full
+                let w = floor(small.extent.width), h = floor(small.extent.height)
+                small = small.cropped(to: CGRect(x: small.extent.minX, y: small.extent.minY, width: w, height: h))
+
+                let heavy = self.applyHeavyStages(to: small, recipe: item.recipe, masterURL: masterURL)
+                let out = self.applyFastGPUStages(to: heavy, recipe: item.recipe)
+                guard !out.extent.isInfinite, let cg = self.ciContext.createCGImage(out, from: out.extent.integral) else { continue }
+                let thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                await MainActor.run {
+                    self.editedThumbnails[aid] = thumb
+                    GridThumbCache.shared.setObject(thumb, forKey: aid as NSString)
+                    if self.selectedAsset?.localIdentifier == aid, self.previewImage == nil { self.previewImage = thumb }
+                    self.statusText = "Lens correction: previews \(i + 1)/\(total)"
+                }
+            }
+
+            for (i, item) in updated.enumerated() {
+                await self.saveLensResultToPhotos(item.asset, recipe: item.recipe, sourceOverride: item.source)
+                await MainActor.run { self.statusText = "Lens correction: gemmer \(i + 1)/\(total)..." }
+            }
+            await MainActor.run { self.statusText = "Lens correction applied to \(total) photo(s)" }
+        }
+    }
+
+    private nonisolated func lensMasterURL(for asset: PHAsset) async -> URL? {
+        await withCheckedContinuation { cont in
+            let req = PHContentEditingInputRequestOptions()
+            req.isNetworkAccessAllowed = true
+            asset.requestContentEditingInput(with: req) { input, _ in
+                cont.resume(returning: input?.fullSizeImageURL)
+            }
+        }
+    }
+
+    private nonisolated func saveLensResultToPhotos(_ asset: PHAsset, recipe rec: EditRecipe, sourceOverride: URL?) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let req = PHContentEditingInputRequestOptions()
+            req.isNetworkAccessAllowed = true
+            req.canHandleAdjustmentData = { $0.formatIdentifier == "com.local.ApertureStudio" }
+            let aid = asset.localIdentifier
+            asset.requestContentEditingInput(with: req) { input, _ in
+                guard let input, let url = input.fullSizeImageURL,
+                      let fullCI = self.loadSourceImage(from: sourceOverride ?? url, recipe: rec) else { cont.resume(); return }
+                var rendered = self.applyFilters(to: fullCI, recipe: rec, masterURL: url)
+                if rendered.extent.origin != .zero && !rendered.extent.isInfinite {
+                    rendered = rendered.transformed(by: CGAffineTransform(translationX: -rendered.extent.origin.x, y: -rendered.extent.origin.y))
+                }
+                let output = PHContentEditingOutput(contentEditingInput: input)
+                // Omit PHAdjustmentData so Apple Photos enables native Revert to Original
+                do {
+                    try self.ciContext.writeJPEGRepresentation(
+                        of: rendered, to: output.renderedContentURL,
+                        colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                        options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95])
+                } catch { cont.resume(); return }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest(for: asset).contentEditingOutput = output
+                }) { ok, _ in
+                    if ok {
+                        DispatchQueue.main.async {
+                            NotificationCenter.default.post(name: NSNotification.Name("RefreshAssetThumb"), object: aid)
+                        }
+                    }
+                    cont.resume()
+                }
+            }
+        }
+    }
+}
+
+enum SidecarFileStore {
+    static let dir: URL = {
+        let d = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop/Photo Comandor/sidecars", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
+    private static func fileURL(_ id: String) -> URL {
+        dir.appendingPathComponent(id.replacingOccurrences(of: "/", with: "_") + ".json")
+    }
+
+    static func load(_ id: String) -> EditRecipe? {
+        let url = fileURL(id)
+        if let data = try? Data(contentsOf: url) {
+            if var rec = try? JSONDecoder().decode(EditRecipe.self, from: data) { if rec.highlights == 1.0 { rec.highlights = 0.0 }; return rec }
+            if let bd = try? JSONEncoder().encode(EditRecipe()),
+               var bDict = try? JSONSerialization.jsonObject(with: bd) as? [String: Any],
+               let sDict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for (k, v) in sDict { bDict[k] = v }
+                if let m = try? JSONSerialization.data(withJSONObject: bDict),
+                   let rec = try? JSONDecoder().decode(EditRecipe.self, from: m) { return rec }
+            }
+        }
+        let key = "ApertureSidecar_" + id
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let rec = try? JSONDecoder().decode(EditRecipe.self, from: data) else { return nil }
+        if (try? data.write(to: url, options: .atomic)) != nil {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        return rec
+    }
+
+    static func delete(_ id: String) {
+        try? FileManager.default.removeItem(at: fileURL(id))
+    }
+
+    static func save(_ rec: EditRecipe, for id: String) {
+        guard let data = try? JSONEncoder().encode(rec) else { return }
+        try? data.write(to: fileURL(id), options: .atomic)
+    }
+}
+
+final class KeywordIndex: @unchecked Sendable {
+    static let shared = KeywordIndex()
+    private var map: [String: String] = [:]
+    private var warmed = Set<String>()
+    private let lock = NSLock()
+    private init() {}
+
+    func set(_ id: String, keywords: [String]) {
+        let joined = keywords.map { $0.lowercased() }.joined(separator: "\n")
+        lock.lock(); map[id] = joined; warmed.insert(id); lock.unlock()
+    }
+
+    func haystack(_ id: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return map[id]
+    }
+
+    func warm(assetIDs: [String], completion: @escaping @MainActor () -> Void) {
+        lock.lock()
+        let missing = assetIDs.filter { !warmed.contains($0) }
+        lock.unlock()
+        guard !missing.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for id in missing {
+                let kws = SidecarFileStore.load(id)?.keywords ?? []
+                self.set(id, keywords: kws)
+            }
+            await MainActor.run { completion() }
+        }
+    }
+}
+
+extension LibraryStore {
+    func scheduleVersionPersist() {
+        versionPersistTask?.cancel()
+        versionPersistTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled else { return }
+            self.persistCurrentRecipeToActiveVersion()
+        }
+    }
+
+    func flushVersionPersist() {
+        guard versionPersistTask != nil else { return }
+        versionPersistTask?.cancel()
+        versionPersistTask = nil
+        persistCurrentRecipeToActiveVersion()
+    }
+}
