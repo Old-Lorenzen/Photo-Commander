@@ -95,7 +95,8 @@ extension DarktableEmbeddedEngine {
         r.cbHighlightsX = hx; r.cbHighlightsY = hy; r.cbHighlightsLum = hLum
         r.edgeSharpen = on("diffuse") ? diffuseSharpen : 0.0
         r.definition = (on("bilat") ? localContrast : 0.0) + (on("atrous") ? atrousClarity : 0.0)
-        r.dehaze = on("hazeremoval") ? hazeStrength : 0.0
+        let schemaHaze = s.value(mod: "hazeremoval", field: "strength", fallback: 0.0)
+        r.dehaze = on("hazeremoval") ? (abs(hazeStrength) > 0.001 ? hazeStrength : schemaHaze) : 0.0
         r.defringePurple = on("hazeremoval") ? defringeAmount : 0.0
         r.defringeGreen = on("hazeremoval") ? defringeAmount * 0.6 : 0.0
         let activeDenoiseLuma = max(on("denoiseprofile") ? denoiseLuma : 0.0, max(on("rawdenoise") ? rawDenoiseThresh : 0.0, on("ai_denoise") ? aiDenoiseLuma : 0.0))
@@ -173,6 +174,26 @@ extension DarktableEmbeddedEngine {
         schema.setValue(mod: "colorbalancergb", field: "vibrance", r.gc.color.vibrance)
         schema.setValue(mod: "colorbalancergb", field: "saturation_global", r.gc.color.saturation)
         schema.setValue(mod: "colorbalancergb", field: "brilliance_global", r.gc.light.tone.whites)
+        func xyToCH(_ x: Double, _ y: Double) -> (Double, Double) {
+            let c = hypot(x, y)
+            if c < 0.001 { return (0.0, 0.0) }
+            var deg = 90.0 - atan2(-y, x) * 180.0 / .pi
+            if deg < 0 { deg += 360.0 }
+            if deg >= 360.0 { deg -= 360.0 }
+            return (min(1.0, c), deg)
+        }
+        let (sC, sH) = xyToCH(r.cbShadowsX, r.cbShadowsY)
+        let (mC, mH) = xyToCH(r.cbMidtonesX, r.cbMidtonesY)
+        let (hC, hH) = xyToCH(r.cbHighlightsX, r.cbHighlightsY)
+        schema.setValue(mod: "colorbalancergb", field: "shadows_C", sC)
+        schema.setValue(mod: "colorbalancergb", field: "shadows_H", sH)
+        schema.setValue(mod: "colorbalancergb", field: "shadows_Y", r.cbShadowsLum)
+        schema.setValue(mod: "colorbalancergb", field: "midtones_C", mC)
+        schema.setValue(mod: "colorbalancergb", field: "midtones_H", mH)
+        schema.setValue(mod: "colorbalancergb", field: "midtones_Y", r.cbMidtonesLum)
+        schema.setValue(mod: "colorbalancergb", field: "highlights_C", hC)
+        schema.setValue(mod: "colorbalancergb", field: "highlights_H", hH)
+        schema.setValue(mod: "colorbalancergb", field: "highlights_Y", r.cbHighlightsLum)
         colorEqSat = 0; velviaStrength = 0
         splitWarmth = r.colorBalanceEnabled ? (r.cbHighlightsX / 0.28) : 0.0
         diffuseSharpen = r.edgeSharpen
@@ -184,6 +205,7 @@ extension DarktableEmbeddedEngine {
         rawDenoiseThresh = 0.0
         aiDenoiseLuma = noiseActive ? r.gc.noise.learned_strength : 0.0
         hazeStrength = r.dehaze
+        schema.setValue(mod: "hazeremoval", field: "strength", r.dehaze)
         defringeAmount = r.defringePurple
         rotationDeg = abs(r.gc.geometry.angle) > 0.01 ? r.gc.geometry.angle : r.straightenAngle
         flipH = r.flipH
@@ -206,7 +228,7 @@ extension DarktableEmbeddedEngine {
         if bwEnabled { enabledModules.insert("monochrome") } else { enabledModules.remove("monochrome") }
         if vignetteScale > 0.005 { enabledModules.insert("vignette") } else { enabledModules.remove("vignette") }
         if abs(splitWarmth) > 0.005 { enabledModules.insert("splittoning") } else { enabledModules.remove("splittoning") }
-        if hazeStrength > 0.005 || defringeAmount > 0.005 { enabledModules.insert("hazeremoval") } else { enabledModules.remove("hazeremoval") }
+        if abs(hazeStrength) > 0.005 || defringeAmount > 0.005 { enabledModules.insert("hazeremoval") } else { enabledModules.remove("hazeremoval") }
         if abs(rotationDeg) > 0.01 || flipH { enabledModules.insert("ashift") } else { enabledModules.remove("ashift") }
         let hasAnyCrop = r.cropX > 0.001 || r.cropY > 0.001 || r.cropW < 0.999 || r.cropH < 0.999
         if hasAnyCrop { enabledModules.insert("crop") } else { enabledModules.remove("crop") }

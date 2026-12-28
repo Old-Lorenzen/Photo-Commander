@@ -94,8 +94,8 @@ if [ -d "./bin" ]; then
 fi
 [ -x "./sync_darktable_runtime.sh" ] && ./sync_darktable_runtime.sh
 bar 86 "Bundling standalone Homebrew dylibs & ExifTool..."
-python3 - << 'PY'
-import os, re, shutil, subprocess, pathlib
+python3 - << 'INNER_PY'
+import glob, re, shutil, subprocess, pathlib
 
 app = pathlib.Path("/Applications/Photo Commander.app")
 fw_dir = app / "Contents/Frameworks"
@@ -111,46 +111,58 @@ def get_deps(macho_path: pathlib.Path):
             deps.append(m.group(1))
     return deps
 
-def resolve_homebrew(dep: str, parent: pathlib.Path):
+def resolve_dep(dep: str):
     if dep.startswith("/opt/homebrew/") or dep.startswith("/usr/local/"):
         p = pathlib.Path(dep)
-        return p.resolve() if p.exists() else None
-    if dep.startswith("@rpath/") or dep.startswith("@loader_path/"):
-        name = pathlib.Path(dep).name
-        for cand in [parent.parent / name, pathlib.Path("/opt/homebrew/lib") / name, pathlib.Path("/usr/local/lib") / name]:
-            if cand.exists():
-                return cand.resolve()
+        if p.exists():
+            return p.resolve()
+    name = pathlib.Path(dep).name
+    for c in [pathlib.Path("/opt/homebrew/lib") / name, pathlib.Path("/usr/local/lib") / name]:
+        if c.exists():
+            return c.resolve()
+    for pat in [f"/opt/homebrew/opt/*/lib/{name}", f"/opt/homebrew/opt/*/lib/*/*/{name}", f"/opt/homebrew/Cellar/*/*/lib/{name}"]:
+        hits = glob.glob(pat)
+        if hits:
+            return pathlib.Path(hits[0]).resolve()
     return None
 
-queue = [main_bin]
+queue = [main_bin] + sorted(fw_dir.glob("*.dylib"))
 visited = set()
-bundled = {}
 
 while queue:
     cur = queue.pop(0)
     if cur in visited or not cur.exists():
         continue
     visited.add(cur)
+    changed = False
     for dep in get_deps(cur):
         if dep.startswith("/System/") or dep.startswith("/usr/lib/") or dep.startswith("@executable_path/"):
             continue
-        real = resolve_homebrew(dep, cur)
+        if dep.startswith("@loader_path/") and (fw_dir / pathlib.Path(dep).name).exists():
+            continue
+        real = resolve_dep(dep)
         if real and real.exists():
             dest = fw_dir / real.name
-            if real.name not in bundled:
+            if not dest.exists():
                 shutil.copy2(real, dest)
                 dest.chmod(0o755)
+                subprocess.run(["codesign", "--remove-signature", str(dest)], stderr=subprocess.DEVNULL)
                 subprocess.run(["install_name_tool", "-id", f"@loader_path/{real.name}", str(dest)], check=True)
-                bundled[real.name] = dest
                 queue.append(dest)
             new_ref = f"@executable_path/../Frameworks/{real.name}" if cur == main_bin else f"@loader_path/{real.name}"
             if dep != new_ref:
+                if not changed:
+                    subprocess.run(["codesign", "--remove-signature", str(cur)], stderr=subprocess.DEVNULL)
+                    changed = True
                 subprocess.run(["install_name_tool", "-change", dep, new_ref, str(cur)], check=True)
 
-for name, dpath in bundled.items():
+for dpath in sorted(fw_dir.glob("*.dylib")):
+    subprocess.run(["codesign", "--remove-signature", str(dpath)], stderr=subprocess.DEVNULL)
     subprocess.run(["codesign", "--force", "--sign", "-", str(dpath)], check=True)
-print(f"Bundled {len(bundled)} standalone dylibs into Contents/Frameworks/")
-PY
+subprocess.run(["codesign", "--remove-signature", str(main_bin)], stderr=subprocess.DEVNULL)
+subprocess.run(["codesign", "--force", "--sign", "-", str(main_bin)], check=True)
+print(f"Bundled & signed {len(list(fw_dir.glob('*.dylib')))} standalone dylibs cleanly")
+INNER_PY
 
 # Bundle ExifTool if installed on build machine
 if [ -x "/opt/homebrew/bin/exiftool" ]; then

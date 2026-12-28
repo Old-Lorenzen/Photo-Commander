@@ -90,17 +90,17 @@ struct DarktableEngineInspectorSection: View {
     @ViewBuilder private var moduleContent: some View {
         if dt.selectedGroup == .quick {
             DarktableModuleCard(id: "exposure", title: "exposure", dt: dt, store: store) {
-                dtRow("Exposure EV", $dt.exposureEV, -4...4)
-                dtRow("Black level", $dt.blackLevel, 0...0.25)
+                dtRow("Exposure EV", \.exposureEV, -4...4)
+                dtRow("Black level", \.blackLevel, 0...0.25)
             }
             DarktableModuleCard(id: dt.activeToneMapper, title: dt.activeToneMapper, dt: dt, store: store) {
                 Picker("", selection: $dt.activeToneMapper) {
                     Text("AgX").tag("agx"); Text("Filmic RGB").tag("filmicrgb"); Text("Sigmoid").tag("sigmoid")
                 }.pickerStyle(.segmented).controlSize(.mini)
-                dtRow("Contrast", $dt.contrast, 0.5...1.8)
-                dtRow("Highlights", $dt.toneHighlights, -1...1)
-                dtRow("Midtones", $dt.toneMidtones, -1...1)
-                dtRow("Shadows", $dt.toneShadows, -1...1)
+                dtRow("Contrast", \.contrast, 0.5...1.8)
+                dtRow("Highlights", \.toneHighlights, -1...1)
+                dtRow("Midtones", \.toneMidtones, -1...1)
+                dtRow("Shadows", \.toneShadows, -1...1)
             }
             DarktableModuleCard(id: "colorbalancergb", title: "color balance rgb", dt: dt, store: store) {
                 dtSchemaRow("hue shift", mod: "colorbalancergb", field: "hue_angle", range: -180.0...180.0, def: 0.0, suffix: "°")
@@ -124,17 +124,17 @@ struct DarktableEngineInspectorSection: View {
             }
         } else if dt.selectedGroup == .tone {
             DarktableModuleCard(id: "exposure", title: "exposure", dt: dt, store: store) {
-                dtRow("Exposure EV", $dt.exposureEV, -4...4)
-                dtRow("Black level", $dt.blackLevel, 0...0.25)
+                dtRow("Exposure EV", \.exposureEV, -4...4)
+                dtRow("Black level", \.blackLevel, 0...0.25)
             }
             DarktableModuleCard(id: dt.activeToneMapper, title: dt.activeToneMapper, dt: dt, store: store) {
                 Picker("", selection: $dt.activeToneMapper) {
                     Text("AgX").tag("agx"); Text("Filmic RGB").tag("filmicrgb"); Text("Sigmoid").tag("sigmoid")
                 }.pickerStyle(.segmented).controlSize(.mini)
-                dtRow("Contrast", $dt.contrast, 0.5...1.8)
-                dtRow("Highlights", $dt.toneHighlights, -1...1)
-                dtRow("Midtones", $dt.toneMidtones, -1...1)
-                dtRow("Shadows", $dt.toneShadows, -1...1)
+                dtRow("Contrast", \.contrast, 0.5...1.8)
+                dtRow("Highlights", \.toneHighlights, -1...1)
+                dtRow("Midtones", \.toneMidtones, -1...1)
+                dtRow("Shadows", \.toneShadows, -1...1)
                 if dt.activeToneMapper == "agx" {
                     dtSubHeader("agx scene range & curve")
                     dtSchemaRow("Black rel. EV", mod: "agx", field: "range_black_relative_ev", range: -20.0...(-0.1), def: -10.0)
@@ -157,9 +157,9 @@ struct DarktableEngineInspectorSection: View {
                 }
             }
             DarktableModuleCard(id: "toneequal", title: "tone equalizer", dt: dt, store: store) {
-                dtRow("Shadows EV", $dt.eqShadows, -1...1)
-                dtRow("Midtones EV", $dt.eqMidtones, -1...1)
-                dtRow("Highlights EV", $dt.eqHighlights, -1...1)
+                dtRow("Shadows EV", \.eqShadows, -1...1)
+                dtRow("Midtones EV", \.eqMidtones, -1...1)
+                dtRow("Highlights EV", \.eqHighlights, -1...1)
                 dtSubHeader("rgb curve (schema)")
                 if let spec = schema.spec(for: "rgbcurve") {
                     ForEach(spec.fields.filter { $0.hasRange && $0.max > $0.min }) { f in
@@ -172,14 +172,14 @@ struct DarktableEngineInspectorSection: View {
                     .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             DarktableModuleCard(id: "rgbcurve", title: "rgb curve & levels", dt: dt, store: store) {
-                dtRow("Shadows", $dt.curveShadows, 0.05...0.45)
-                dtRow("Midtones", $dt.curveMidtones, 0.25...0.75)
-                dtRow("Highlights", $dt.curveHighlights, 0.55...0.95)
+                dtRow("Shadows", \.curveShadows, 0.05...0.45)
+                dtRow("Midtones", \.curveMidtones, 0.25...0.75)
+                dtRow("Highlights", \.curveHighlights, 0.55...0.95)
             }
         } else if dt.selectedGroup == .color {
             DarktableModuleCard(id: "channelmixerrgb", title: "color calibration (CAT16)", dt: dt, store: store) {
-                dtRow("Temperature K", $dt.temperatureK, 2500...11000)
-                dtRow("Tint", $dt.tintValue, -100...100)
+                dtRow("Temperature K", \.temperatureK, 2500...11000)
+                dtRow("Tint", \.tintValue, -100...100)
                 dtSubHeader("white balance / temperature (schema)")
                 if let spec = schema.spec(for: "temperature") {
                     ForEach(spec.fields.filter { $0.hasRange && $0.max > $0.min }) { f in
@@ -251,15 +251,15 @@ struct DarktableEngineInspectorSection: View {
             }
             PrecisionAndColorEditorCard(store: store, expanded: $colorEditorExpanded)
             DarktableModuleCard(id: "colorequal", title: "color equalizer & velvia", dt: dt, store: store) {
-                dtRow("Color EQ Sat", $dt.colorEqSat, -0.5...0.5)
-                dtRow("Velvia", $dt.velviaStrength, 0...1)
+                dtRow("Color EQ Sat", \.colorEqSat, -0.5...0.5)
+                dtRow("Velvia", \.velviaStrength, 0...1)
             }
             DarktableModuleCard(id: "splittoning", title: "split toning", dt: dt, store: store) {
-                dtRow("Warm/Cool Split", $dt.splitWarmth, -1...1)
+                dtRow("Warm/Cool Split", \.splitWarmth, -1...1)
             }
         } else if dt.selectedGroup == .correct {
             DarktableModuleCard(id: "diffuse", title: "diffuse or sharpen", dt: dt, store: store) {
-                dtRow("Sharpen / Deblur", $dt.diffuseSharpen, 0...2)
+                dtRow("Sharpen / Deblur", \.diffuseSharpen, 0...2)
                 dtSubHeader("diffusion speed (wavelets)")
                 dtSchemaRow("1st order", mod: "diffuse", field: "first", range: -1.0...1.0, def: 0.0)
                 dtSchemaRow("2nd order", mod: "diffuse", field: "second", range: -1.0...1.0, def: 0.0)
@@ -268,25 +268,25 @@ struct DarktableEngineInspectorSection: View {
                 dtSchemaRow("Edge threshold", mod: "diffuse", field: "threshold", range: 0.0...8.0, def: 0.0)
             }
             DarktableModuleCard(id: "bilat", title: "local contrast & atrous", dt: dt, store: store) {
-                dtRow("Local contrast", $dt.localContrast, 0...1.5)
-                dtRow("Contrast EQ", $dt.atrousClarity, 0...1.5)
+                dtRow("Local contrast", \.localContrast, 0...1.5)
+                dtRow("Contrast EQ", \.atrousClarity, 0...1.5)
             }
             DarktableModuleCard(id: "denoiseprofile", title: "denoise (profiled) & raw", dt: dt, store: store) {
-                dtRow("Luma strength", $dt.denoiseLuma, 0...1)
-                dtRow("Chroma strength", $dt.denoiseChroma, 0...1)
-                dtRow("RAW Denoise", $dt.rawDenoiseThresh, 0...1)
+                dtRow("Luma strength", \.denoiseLuma, 0...1)
+                dtRow("Chroma strength", \.denoiseChroma, 0...1)
+                dtRow("RAW Denoise", \.rawDenoiseThresh, 0...1)
             }
             DarktableModuleCard(id: "hazeremoval", title: "haze & defringe", dt: dt, store: store) {
-                dtRow("Haze removal", $dt.hazeStrength, -1...1)
-                dtRow("Defringe", $dt.defringeAmount, 0...1)
+                dtRow("Haze removal", \.hazeStrength, -1...1)
+                dtRow("Defringe", \.defringeAmount, 0...1)
             }
 
             DarktableModuleCard(id: "ashift", title: "rotate & perspective", dt: dt, store: store) {
-                dtRow("Rotation angle", $dt.rotationDeg, -45...45)
+                dtRow("Rotation angle", \.rotationDeg, -45...45)
                 Toggle("Flip Horizontal", isOn: Binding(get: { dt.flipH }, set: { dt.flipH = $0; if $0 { dt.enabledModules.insert("ashift") } else if dt.rotationDeg == 0 { dt.enabledModules.remove("ashift") }; dt.syncAndRender(store, interactive: false) })).font(.caption2).tint(.orange)
             }
             DarktableModuleCard(id: "crop", title: "crop", dt: dt, store: store) {
-                dtRow("Crop inset", $dt.cropInset, 0...0.4)
+                dtRow("Crop inset", \.cropInset, 0...0.4)
             }
             DarktableModuleCard(id: "lens", title: "lens correction", dt: dt, store: store) {
                 let exifLensStr = store.exifInfo.lens.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -417,16 +417,16 @@ struct DarktableEngineInspectorSection: View {
                     }
                 }
 
-                dtRow("Distortion", $dt.distortionK1, -0.5...0.5)
-                dtRow("CA Red", $dt.caRed, -0.02...0.02)
-                dtRow("CA Blue", $dt.caBlue, -0.02...0.02)
+                dtRow("Distortion", \.distortionK1, -0.5...0.5)
+                dtRow("CA Red", \.caRed, -0.02...0.02)
+                dtRow("CA Blue", \.caBlue, -0.02...0.02)
             }
         } else if dt.selectedGroup == .effects {
             DarktableModuleCard(id: "vignette", title: "vignetting", dt: dt, store: store) {
-                dtRow("Falloff strength", $dt.vignetteScale, 0...1)
+                dtRow("Falloff strength", \.vignetteScale, 0...1)
             }
             DarktableModuleCard(id: "graduatednd", title: "graduated density", dt: dt, store: store) {
-                dtRow("ND Exposure", $dt.gradNDExposure, -2...2)
+                dtRow("ND Exposure", \.gradNDExposure, -2...2)
             }
             DarktableModuleCard(id: "monochrome", title: "monochrome", dt: dt, store: store) {
                 Toggle("Enable B&W", isOn: Binding(get: { dt.bwEnabled }, set: { dt.bwEnabled = $0; if $0 { dt.enabledModules.insert("monochrome") } else { dt.enabledModules.remove("monochrome") }; dt.syncAndRender(store, interactive: false) })).font(.caption2).tint(.orange)
@@ -445,7 +445,7 @@ struct DarktableEngineInspectorSection: View {
                     if tier != "off" { store.triggerGcDenoiseWithProgress(tierLabel: tier == "balanced" ? "Natural" : tier.capitalized) }
                     else { store.renderPreview() }
                 }
-                dtRow("AI Denoise Luma", $dt.aiDenoiseLuma, 0...1)
+                dtRow("AI Denoise Luma", \.aiDenoiseLuma, 0...1)
                 Button("Run Neural RAW Denoise") { store.runRawForgeDenoise() }.buttonStyle(.bordered).controlSize(.mini)
             }
             DarktableModuleCard(id: "sky_replacement", title: "sky replacement (AI)", dt: dt, store: store) {
@@ -668,8 +668,8 @@ struct DarktableEngineInspectorSection: View {
         .padding(.vertical, 1)
     }
 
-    private func dtRow(_ label: String, _ b: Binding<Double>, _ r: ClosedRange<Double>, mod: String? = nil) -> some View {
-        DTAutoActivateSliderRow(label: label, binding: b, range: r, explicitMod: mod, dt: dt, store: store)
+    private func dtRow(_ label: String, _ kp: ReferenceWritableKeyPath<DarktableEmbeddedEngine, Double>, _ r: ClosedRange<Double>, mod: String? = nil) -> some View {
+        DTAutoActivateSliderRow(label: label, keyPath: kp, range: r, explicitMod: mod, dt: dt, store: store)
     }
 }
 
@@ -823,7 +823,7 @@ struct DarktableAIMaskBoxView: View {
 
 private struct DTAutoActivateSliderRow: View {
     let label: String
-    @Binding var binding: Double
+    let keyPath: ReferenceWritableKeyPath<DarktableEmbeddedEngine, Double>
     let range: ClosedRange<Double>
     let explicitMod: String?
     @ObservedObject var dt: DarktableEmbeddedEngine
@@ -840,20 +840,21 @@ private struct DTAutoActivateSliderRow: View {
     }
 
     var body: some View {
+        let curVal = dt[keyPath: keyPath]
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(label).font(.system(size: 10.5)).foregroundColor(.primary).lineLimit(1)
                 Spacer(minLength: 4)
-                Text(String(format: "%.2f", binding)).font(.system(size: 10, weight: .medium, design: .monospaced))
+                Text(String(format: "%.2f", curVal)).font(.system(size: 10, weight: .medium, design: .monospaced))
                     .foregroundColor(Color.white.opacity(0.85))
                     .padding(.horizontal, 5).padding(.vertical, 1.5)
                     .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 3.5, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 3.5, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.6))
             }
             Slider(value: Binding(
-                get: { binding },
-                set: {
-                    binding = $0
+                get: { dt[keyPath: keyPath] },
+                set: { newVal in
+                    dt[keyPath: keyPath] = newVal
                     activateModule()
                     dt.syncAndRender(store, interactive: true)
                 }

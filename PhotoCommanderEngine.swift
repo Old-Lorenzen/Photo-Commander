@@ -1980,9 +1980,11 @@ class LibraryStore: ObservableObject, @unchecked Sendable {
         gridSelectWorkItem?.cancel(); gridSelectWorkItem = nil
         // Persist the previous photo's edits locally; never force a full Apple Photos render on
         // every filmstrip click (that caused repeated "saving" and visible jumps).
+        let hadPendingAutoSave = (autoSaveTask != nil)
         if autoSaveTask != nil { autoSaveTask?.cancel(); autoSaveTask = nil }
-        if let prevID = selectedAsset?.localIdentifier, hasAnyRecipeData(recipe) {
-            saveSidecar(for: prevID, overrideRecipe: recipe)
+        if let prevAsset = selectedAsset, hasAnyRecipeData(recipe) {
+            saveSidecar(for: prevAsset.localIdentifier, overrideRecipe: recipe)
+            if hadPendingAutoSave && autoSaveEnabled { saveToApplePhotos() }
         }
         let token = UUID()
         activeAssetToken = token
@@ -3460,7 +3462,7 @@ extension LibraryStore {
             current = SkyReplacementEngine.shared.apply(to: current, settings: recipe.skyReplacement, assetKey: skyKey)
         }
         current = applyAIForegroundBackground(to: current, recipe: recipe, assetID: aiMaskCacheKey(assetID: assetKey, recipe: recipe, extent: current.extent))
-        current = applyPrecisionAndColorTools(to: current, recipe: recipe, focusMask: (isRenderingExport || forceExport) ? false : showFocusMask, rangeMask: (isRenderingExport || forceExport) ? false : showColorRangeMask, selectedSliceIdx: selectedColorSliceIndex)
+        current = applyPrecisionAndColorTools(to: current, recipe: recipe, focusMask: (isRenderingExport || forceExport) ? false : showFocusMask, rangeMask: (isRenderingExport || forceExport) ? false : showColorRangeMask, selectedSliceIdx: selectedColorSliceIndex, isInteractive: isInteractive)
         current = applyGradientMasks(to: current, recipe: recipe)
         current = applyTextureAndHSL(to: current, recipe: recipe)
         current = applyThreeWayColorWheels(to: current, recipe: recipe)
@@ -4000,7 +4002,7 @@ extension LibraryStore {
                             GridThumbCache.shared.setObject(thumbNS, forKey: aid as NSString)
                             NotificationCenter.default.post(name: NSNotification.Name("RefreshAssetThumb"), object: aid)
                         }
-                        if !isInteractive && !recipeIsDefault && !EditPreviewCache.exists(for: aid) {
+                        if !isInteractive && !recipeIsDefault {
                             let cacheCI = cleanOut
                             let cacheCtx = self.ciContext
                             let destURL = EditPreviewCache.fileURL(for: aid)

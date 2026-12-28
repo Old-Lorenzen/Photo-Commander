@@ -1,19 +1,28 @@
+# Build & Xcode artifacts
 .build_obj/
+*.o
+*.swiftdeps
+*.dmg
+*.app/
+.DS_Store
+
+# All backups, copies, and temporary files
 .perf_backup*/
+.pc_bak*/
 *backup*/
 *Backup*/
+*bak*/
 *.bak
 *.bak*
 *.namebak
+*.dehaze_save
 *.orig
 *.old
 *~
 *.swp
 *.tmp
-*.o
-*.swiftdeps
-*.dmg
-*.app/
+
+# Prebuilt binaries, libraries, runtimes & AI model weights
 *.dylib
 *.a
 *.so
@@ -29,4 +38,3 @@ models/
 *.mlpackage/
 *.mlmodelc/
 gfpgan/weights/
-.DS_Store

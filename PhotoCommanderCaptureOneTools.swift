@@ -117,7 +117,7 @@ extension EditRecipe {
 }
 
 extension LibraryStore {
-    nonisolated func applyPrecisionAndColorTools(to input: CIImage, recipe: EditRecipe, focusMask: Bool, rangeMask: Bool = false, selectedSliceIdx: Int = 0) -> CIImage {
+    nonisolated func applyPrecisionAndColorTools(to input: CIImage, recipe: EditRecipe, focusMask: Bool, rangeMask: Bool = false, selectedSliceIdx: Int = 0, isInteractive: Bool = false) -> CIImage {
         var out = input; var ext = out.extent
         if abs(recipe.keystoneVertical) > 0.004 || abs(recipe.keystoneHorizontal) > 0.004 {
             let vShift = CGFloat(recipe.keystoneVertical) * ext.width * 0.18; let hShift = CGFloat(recipe.keystoneHorizontal) * ext.height * 0.18
@@ -133,13 +133,17 @@ extension LibraryStore {
             var gImg = out.applyingFilter("CIGammaAdjust", parameters: ["inputPower": 1.0 / 2.2])
 
             if dh > 0 {
-                // 1. Wide-radius Dark-Channel Atmospheric Veil estimation
+                // 1. Wide-radius Dark-Channel Atmospheric Veil estimation (0.25x fast pass during interactive drags)
                 let minRGB = gImg.applyingFilter("CIMinimumComponent")
                 let veilSigma = max(40.0, min(ext.width, ext.height) * 0.045)
-                let veil = minRGB
-                    .clampedToExtent()
-                    .applyingGaussianBlur(sigma: veilSigma)
-                    .cropped(to: ext)
+                let veil: CIImage
+                if isInteractive {
+                    let down = minRGB.transformed(by: CGAffineTransform(scaleX: 0.25, y: 0.25))
+                    let blurred = down.clampedToExtent().applyingGaussianBlur(sigma: veilSigma * 0.25).cropped(to: down.extent)
+                    veil = blurred.transformed(by: CGAffineTransform(scaleX: 4.0, y: 4.0)).cropped(to: ext)
+                } else {
+                    veil = minRGB.clampedToExtent().applyingGaussianBlur(sigma: veilSigma).cropped(to: ext)
+                }
 
                 // 2. Subtract atmospheric veil with smooth shadow protection (prevents black clipping)
                 let veilStrength = CGFloat(dh * 0.85)
