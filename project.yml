@@ -1,0 +1,27 @@
+name: Photo Commander
+options:
+  bundleIdPrefix: com.local
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: com.local.ApertureStudio
+    PRODUCT_NAME: Photo Commander
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    SWIFT_OBJC_BRIDGING_HEADER: Shared/Bridging-Header.h
+    HEADER_SEARCH_PATHS: "$(inherited) /opt/homebrew/opt/opencv/include/opencv5"
+    LIBRARY_SEARCH_PATHS: "$(inherited) /opt/homebrew/opt/opencv/lib"
+    OTHER_LDFLAGS: "-L/opt/homebrew/opt/opencv/lib -lopencv_core -lopencv_imgproc -lopencv_stitching -lopencv_features"
+targets:
+  Photo Commander:
+    type: application
+    platform: macOS
+    sources:
+      - App
+      - Shared
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: "Photo Commander"
+        CFBundleName: "Photo Commander"
+        CFBundleExecutable: "PhotoCommander"
+        NSPhotoLibraryUsageDescription: "Photo Commander accesses your Apple Photos library for non-destructive RAW editing and organization."
+        NSPhotoLibraryAddUsageDescription: "Photo Commander saves edited photos and versions to your Apple Photos library."

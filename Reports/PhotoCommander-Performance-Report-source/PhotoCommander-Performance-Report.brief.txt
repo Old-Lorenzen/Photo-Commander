@@ -1,0 +1,28 @@
+A polished technical report for Henrik, the developer/owner of a native macOS photo app called "Photo Commander" (built in Swift/SwiftUI with Core Image and Metal, project at /Users/henrik/Desktop/Photo Comandor). Title: "Photo Commander — Why the Grid and Rotate Feel Slow, and How Apple Photos Avoids It".
+
+Purpose: a report he can keep and share, comparing his app's rendering architecture with Apple Photos and stating the concrete cause of sluggishness plus the fix to make. Written in English. Audience: a developer and anyone else technical reviewing the app's performance.
+
+Content to cover (in this order):
+
+1. Summary / key finding: Measured in a screen recording of the app, the status bar reports "7 fps · 140.5 ms" — about 140 ms of render work per photo, constant throughout. The selection highlight is instant; the rotate does happen but takes 0.3–1 s per tile to appear, and some selected tiles did not visibly rotate within the 8-second clip. So the bottleneck is the per-photo render path, not the canvas or the animation.
+
+2. How Apple Photos does it — five numbered points:
+   (a) Nothing is rendered at edit time: a rotate in Photos is metadata only; the asset gets an orientation/transform record and the thumbnail is regenerated once in the background at tile size. The grid never waits on the full pipeline.
+   (b) The grid is thumbnails, not renders: Photos keeps a persistent, pre-built thumbnail database at several sizes (~360 px, ~1024 px, plus a display-sized preview). Scrolling and selecting just blit already-decoded, already-corrected images — no filter chain, no per-photo work.
+   (c) The editor view uses a display-sized preview, not the master: editing happens against a ~2000 px proxy; the full-resolution render runs once, on export or save-to-library.
+   (d) GPU-only path: Core Image/Metal runs the whole adjustment chain on the GPU and Core Animation presents it. There is no createCGImage round-trip per frame — that CPU copy is the classic cause of "everything feels heavy".
+   (e) Everything is off the main thread with generations: a superseded edit is dropped, never queued behind the old one.
+
+3. What Photo Commander does differently:
+   - renderPreview runs applyHeavyStages then applyFastGPUStages, then a 180 px createCGImage for the preview image, then a full areaHistogram + histogramDisplay createCGImage — both CPU pulls from the GPU — on every non-interactive render. That is the 140.5 ms measured, per photo.
+   - Rotating 5 photos calls that path once per photo and re-renders each thumbnail through the same pipeline, serially on renderQueue (a serial dispatch queue, label com.local.ApertureStudio.render, QoS userInteractive).
+   - The grid thumbnail and the editor render are two different code paths with two different caches, which is why the two can disagree — the source of the "rotated photo looks unrotated in the grid" problem.
+   - Reference points in the code: ApertureEngine.swift — applyHeavyStages at line 961, applyFastGPUStages, renderPreview's histogram block around line 1649 (CIFilter.histogramDisplay / CIFilter.areaHistogram), renderQueue at line 195; grid cell rendering in ApertureViews.swift (ThumbnailView, GridThumbCache).
+
+4. The one change that closes most of the gap: move the histogram out of the render path (compute it only when the histogram panel is visible) and drop the 180 px createCGImage, because the Metal canvas already receives the CIImage directly and draws it. That removes two full-frame GPU-to-CPU readbacks from every render and should bring 140 ms down to roughly the cost of the filter chain alone. Mention as a further step: caching the decoded RAW so a rotate does not re-decode, and rendering a rotate at draw time as a quarter-turn transform instead of a full pipeline pass.
+
+5. A short "what was fixed so far" list, honest about verification: fixed the grid thumbnail being requested at 220 px with resizeMode .fast into cells up to 260 pt wide (now requested at retina scale with .exact); fixed the Metal view being paused with enableSetNeedsDisplay = false while the renderer pushed frames itself; fixed rapid rotates being replayed from a stale recipe snapshot (render generations); removed a deep recipe comparison (recipe == EditRecipe()) from every render, replaced with a cached hashed signature; fixed the rotated thumbnail being deleted by the "no edits" fast path. State that only the code path and the shipped binary were verified, not the on-screen result.
+
+Include a small comparison table (Aspect | Apple Photos | Photo Commander) with rows: rotate in grid, grid image source, editor resolution, GPU/CPU boundary, main thread, histogram. And a short figure/measurement callout: "7 fps · 140.5 ms per render (measured from the status bar in a screen recording)".
+
+Tone: precise, technical, no marketing language, no invented numbers beyond those given. Use section headings, a clean professional layout, and a footer with the app name and "internal technical note".

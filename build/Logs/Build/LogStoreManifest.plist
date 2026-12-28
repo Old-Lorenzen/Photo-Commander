@@ -1,0 +1,179 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>logFormatVersion</key>
+	<integer>13</integer>
+	<key>logs</key>
+	<dict>
+		<key>429C9236-F249-42B1-A4E4-E7BC24DA9E75</key>
+		<dict>
+			<key>className</key>
+			<string>IDECommandLineBuildLog</string>
+			<key>documentTypeString</key>
+			<string>&lt;nil&gt;</string>
+			<key>domainType</key>
+			<string>Xcode.IDEActivityLogDomainType.BuildLog</string>
+			<key>fileName</key>
+			<string>429C9236-F249-42B1-A4E4-E7BC24DA9E75.xcactivitylog</string>
+			<key>hasPrimaryLog</key>
+			<true/>
+			<key>primaryObservable</key>
+			<dict>
+				<key>highLevelStatus</key>
+				<string>E</string>
+				<key>totalNumberOfAnalyzerIssues</key>
+				<integer>0</integer>
+				<key>totalNumberOfErrors</key>
+				<integer>1</integer>
+				<key>totalNumberOfTestFailures</key>
+				<integer>0</integer>
+				<key>totalNumberOfWarnings</key>
+				<integer>0</integer>
+			</dict>
+			<key>schemeIdentifier-containerName</key>
+			<string>Pano-stich project</string>
+			<key>schemeIdentifier-schemeName</key>
+			<string>Pano-stich</string>
+			<key>schemeIdentifier-sharedScheme</key>
+			<integer>1</integer>
+			<key>signature</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>timeStartedRecording</key>
+			<real>818179950.61663997</real>
+			<key>timeStoppedRecording</key>
+			<real>818179951.12491405</real>
+			<key>title</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>uniqueIdentifier</key>
+			<string>429C9236-F249-42B1-A4E4-E7BC24DA9E75</string>
+		</dict>
+		<key>466CA528-135A-4BCB-BF13-B2D39DDEF25C</key>
+		<dict>
+			<key>className</key>
+			<string>IDECommandLineBuildLog</string>
+			<key>documentTypeString</key>
+			<string>&lt;nil&gt;</string>
+			<key>domainType</key>
+			<string>Xcode.IDEActivityLogDomainType.BuildLog</string>
+			<key>fileName</key>
+			<string>466CA528-135A-4BCB-BF13-B2D39DDEF25C.xcactivitylog</string>
+			<key>hasPrimaryLog</key>
+			<true/>
+			<key>primaryObservable</key>
+			<dict>
+				<key>highLevelStatus</key>
+				<string>W</string>
+				<key>totalNumberOfAnalyzerIssues</key>
+				<integer>0</integer>
+				<key>totalNumberOfErrors</key>
+				<integer>0</integer>
+				<key>totalNumberOfTestFailures</key>
+				<integer>0</integer>
+				<key>totalNumberOfWarnings</key>
+				<integer>45</integer>
+			</dict>
+			<key>schemeIdentifier-containerName</key>
+			<string>Pano-stich project</string>
+			<key>schemeIdentifier-schemeName</key>
+			<string>Pano-stich</string>
+			<key>schemeIdentifier-sharedScheme</key>
+			<integer>1</integer>
+			<key>signature</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>timeStartedRecording</key>
+			<real>818179633.17897403</real>
+			<key>timeStoppedRecording</key>
+			<real>818179635.205217</real>
+			<key>title</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>uniqueIdentifier</key>
+			<string>466CA528-135A-4BCB-BF13-B2D39DDEF25C</string>
+		</dict>
+		<key>A7F48C4D-BDE9-453B-980D-DEFF6470883F</key>
+		<dict>
+			<key>className</key>
+			<string>IDECommandLineBuildLog</string>
+			<key>documentTypeString</key>
+			<string>&lt;nil&gt;</string>
+			<key>domainType</key>
+			<string>Xcode.IDEActivityLogDomainType.BuildLog</string>
+			<key>fileName</key>
+			<string>A7F48C4D-BDE9-453B-980D-DEFF6470883F.xcactivitylog</string>
+			<key>hasPrimaryLog</key>
+			<true/>
+			<key>primaryObservable</key>
+			<dict>
+				<key>highLevelStatus</key>
+				<string>W</string>
+				<key>totalNumberOfAnalyzerIssues</key>
+				<integer>0</integer>
+				<key>totalNumberOfErrors</key>
+				<integer>0</integer>
+				<key>totalNumberOfTestFailures</key>
+				<integer>0</integer>
+				<key>totalNumberOfWarnings</key>
+				<integer>46</integer>
+			</dict>
+			<key>schemeIdentifier-containerName</key>
+			<string>Pano-stich project</string>
+			<key>schemeIdentifier-schemeName</key>
+			<string>Pano-stich</string>
+			<key>schemeIdentifier-sharedScheme</key>
+			<integer>1</integer>
+			<key>signature</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>timeStartedRecording</key>
+			<real>818179698.65543401</real>
+			<key>timeStoppedRecording</key>
+			<real>818179700.84753704</real>
+			<key>title</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>uniqueIdentifier</key>
+			<string>A7F48C4D-BDE9-453B-980D-DEFF6470883F</string>
+		</dict>
+		<key>EF6F1568-B73C-48E0-99A5-C18B2A45298C</key>
+		<dict>
+			<key>className</key>
+			<string>IDECommandLineBuildLog</string>
+			<key>documentTypeString</key>
+			<string>&lt;nil&gt;</string>
+			<key>domainType</key>
+			<string>Xcode.IDEActivityLogDomainType.BuildLog</string>
+			<key>fileName</key>
+			<string>EF6F1568-B73C-48E0-99A5-C18B2A45298C.xcactivitylog</string>
+			<key>hasPrimaryLog</key>
+			<true/>
+			<key>primaryObservable</key>
+			<dict>
+				<key>highLevelStatus</key>
+				<string>W</string>
+				<key>totalNumberOfAnalyzerIssues</key>
+				<integer>0</integer>
+				<key>totalNumberOfErrors</key>
+				<integer>0</integer>
+				<key>totalNumberOfTestFailures</key>
+				<integer>0</integer>
+				<key>totalNumberOfWarnings</key>
+				<integer>46</integer>
+			</dict>
+			<key>schemeIdentifier-containerName</key>
+			<string>Pano-stich project</string>
+			<key>schemeIdentifier-schemeName</key>
+			<string>Pano-stich</string>
+			<key>schemeIdentifier-sharedScheme</key>
+			<integer>1</integer>
+			<key>signature</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>timeStartedRecording</key>
+			<real>818179792.070171</real>
+			<key>timeStoppedRecording</key>
+			<real>818179795.26618302</real>
+			<key>title</key>
+			<string>Building project Pano-stich with scheme Pano-stich and configuration Release</string>
+			<key>uniqueIdentifier</key>
+			<string>EF6F1568-B73C-48E0-99A5-C18B2A45298C</string>
+		</dict>
+	</dict>
+</dict>
+</plist>

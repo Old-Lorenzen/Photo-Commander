@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en-GB" data-accent="slate" data-look="minimal" data-design="report-schematic"><head><meta charset="utf-8"><title>Photo Commander — Why the Grid and Rotate Feel Slow, and How Apple Photos Avoids It</title><link rel="stylesheet" href="system.css"><style id="page-numbers">@page { size: A4; margin: 0.7in 0.75in 0.6in; @bottom-right { content: counter(page) "/" counter(pages); font-family: "Inter"; font-size: 9px; color: #8b9099; } }</style></head>
+<body class="doc genre-form relaxed">
+<p class="running">Photo Commander · Internal technical note</p>
+
+<div class="doc-head">
+  <div>
+    <p class="kicker">Photo Commander · Internal technical note</p>
+    <h1>Why the Grid and Rotate Feel Slow, and How Apple Photos Avoids It</h1>
+  </div>
+  <div class="meta">11 December 2026<br>Prepared for Henrik<br>Swift · SwiftUI · Core Image · Metal</div>
+</div>
+
+<div class="summary-band">
+  <p class="lead">The app spends about 140 ms of render work per photo, on every non-interactive render. The bottleneck is the per-photo render path — not the canvas, and not the animation.</p>
+  <div class="tiles">
+    <div class="tile"><span class="value" style="white-space: nowrap;">7 fps</span><span class="label">Status bar during grid and rotate work</span></div>
+    <div class="tile"><span class="value" style="white-space: nowrap; font-size: 23.3px;">140.5 ms</span><span class="label">Render work per photo, constant</span></div>
+    <div class="tile"><span class="value" style="white-space: nowrap;">0.3–1 s</span><span class="label">Time for a rotate to appear, per tile</span></div>
+    <div class="tile"><span class="value" style="white-space: nowrap;">2</span><span class="label">GPU-to-CPU readbacks per render</span></div>
+  </div>
+</div>
+
+<h2>1. Summary and key finding</h2>
+
+<p>The behaviour was measured in a screen recording of the app. Throughout the recording the status bar reports <b>7 fps · 140.5 ms</b>: roughly 140 ms of render work per photo, and the figure stays constant for the whole clip rather than spiking and settling.</p>
+
+<p>Three observations narrow down where that time goes:</p>
+<ul>
+  <li><b>The selection highlight is instant.</b> The grid responds to the pointer immediately, so the canvas, hit-testing and the cell chrome are not the problem.</li>
+  <li><b>The rotate does happen, but late.</b> Each rotated tile takes 0.3–1 s to show its new orientation.</li>
+  <li><b>Some tiles never update.</b> Several selected tiles did not visibly rotate at all within the 8-second clip.</li>
+</ul>
+
+<p>The combination — instant highlight, delayed and incomplete image updates, a steady 140 ms per photo — points to a per-photo render path that is invoked synchronously for each tile. The canvas and the animation are only the visible symptom: they are waiting on a render that should not be happening at all.</p>
+
+<div class="callout">
+  <p><b>Measurement.</b> 7 fps · 140.5 ms per render, read from the status bar in a screen recording of the app. The value is constant throughout the clip; a rotate of five photos therefore queues five of these renders one behind the other.</p>
+</div>
+
+<h2>2. How Apple Photos avoids the same problem</h2>
+
+<p>Photos does not render anything at the moment the user edits. The architecture is built so that the grid and the editor never wait on the full image pipeline.</p>
+
+<ol class="steps">
+  <li><b>Nothing is rendered at edit time.</b> A rotate in Photos is a metadata change. The asset gets an orientation/transform record, and the thumbnail is regenerated once, in the background, at tile size. The grid never waits on the full pipeline.</li>
+  <li><b>The grid is thumbnails, not renders.</b> Photos keeps a persistent, pre-built thumbnail database at several sizes (about 360 px and about 1024 px, plus a display-sized preview). Scrolling and selecting only blit already-decoded, already-corrected images — no filter chain, no per-photo work.</li>
+  <li><b>The editor uses a display-sized preview, not the master.</b> Editing happens against a proxy of about 2000 px. The full-resolution render runs once, on export or save-to-library.</li>
+  <li><b>GPU-only path.</b> Core Image and Metal run the whole adjustment chain on the GPU and Core Animation presents the result. There is no <code>createCGImage</code> round-trip per frame; that CPU copy is the classic cause of everything feeling heavy.</li>
+  <li><b>Everything is off the main thread, with generations.</b> A superseded edit is dropped rather than queued behind the older one, so a burst of edits does not build a backlog.</li>
+</ol>
+
+<h2>3. What Photo Commander does differently</h2>
+
+<h3>The render path</h3>
+
+<p><code>renderPreview</code> runs <code>applyHeavyStages</code>, then <code>applyFastGPUStages</code>. It then pulls a 180 px preview with <code>createCGImage</code>, and immediately after that it runs a full <code>areaHistogram</code> plus a <code>histogramDisplay</code> <code>createCGImage</code>. Both of those last two steps are CPU pulls from the GPU, and both run on <em>every non-interactive render</em>. That is the 140.5 ms measured, per photo.</p>
+
+<p>Rotating five photos calls this path once per photo and re-renders each thumbnail through the same pipeline, serially on <code>renderQueue</code> — a serial dispatch queue (label <code>com.local.ApertureStudio.render</code>, QoS <code>userInteractive</code>). Five photos means five consecutive 140 ms renders before the last tile settles.</p>
+
+<h3>Two paths, two caches</h3>
+
+<p>The grid thumbnail and the editor render are two different code paths with two different caches. That is why the two can disagree — it is the source of the "rotated photo looks unrotated in the grid" problem. A fix applied to one path does not reach the other.</p>
+
+<h3>Reference points in the code</h3>
+
+<table class="data">
+  <tbody><tr><th>File</th><th>Location</th><th>What it is</th></tr>
+  <tr><td>ApertureEngine.swift</td><td>line 961</td><td><code>applyHeavyStages</code> — first stage of the render</td></tr>
+  <tr><td>ApertureEngine.swift</td><td><code>applyFastGPUStages</code></td><td>Second stage; follows the heavy stages</td></tr>
+  <tr><td>ApertureEngine.swift</td><td>around line 1649</td><td><code>renderPreview</code> histogram block: <code>CIFilter.histogramDisplay</code> / <code>CIFilter.areaHistogram</code></td></tr>
+  <tr><td>ApertureEngine.swift</td><td>line 195</td><td><code>renderQueue</code> — serial queue, <code>com.local.ApertureStudio.render</code></td></tr>
+  <tr><td>ApertureViews.swift</td><td><code>ThumbnailView</code>, <code>GridThumbCache</code></td><td>Grid cell rendering and its cache</td></tr>
+</tbody></table>
+
+<div style="break-before: auto;"></div>
+
+<h2>4. The one change that closes most of the gap</h2>
+
+<p>Move the histogram out of the render path — compute it only when the histogram panel is visible — and drop the 180 px <code>createCGImage</code>, because the Metal canvas already receives the <code>CIImage</code> directly and draws it.</p>
+
+<p>That removes two full-frame GPU-to-CPU readbacks from every render. What is left is the filter chain itself, so 140 ms should come down to roughly the cost of the filter chain alone.</p>
+
+<h3>Further steps, in order of value</h3>
+<ol>
+  <li><b>Cache the decoded RAW</b>, so a rotate does not re-decode the file.</li>
+  <li><b>Render a rotate at draw time</b> as a quarter-turn transform, instead of running a full pipeline pass for it.</li>
+  <li><b>Converge the two paths.</b> Have the grid read from the same corrected thumbnail source as the editor, so the two caches cannot disagree.</li>
+</ol>
+
+<h2>5. What was fixed so far</h2>
+
+<p>These changes are in place. Only the code path and the shipped binary were verified — the on-screen result has not been confirmed in a recording since.</p>
+
+<table class="data">
+  <tbody><tr><th>Symptom</th><th>Change</th></tr>
+  <tr><td>Grid thumbnails soft and slow</td><td>The grid thumbnail was requested at 220 px with <code>resizeMode .fast</code> into cells up to 260 pt wide; it is now requested at retina scale with <code>.exact</code>.</td></tr>
+  <tr><td>Metal view redrawing erratically</td><td>The view was paused with <code>enableSetNeedsDisplay = false</code> while the renderer pushed frames itself; the display mode is now consistent with who drives the redraw.</td></tr>
+  <tr><td>Rapid rotates replayed incorrectly</td><td>Rapid rotates were replayed from a stale recipe snapshot; render generations now drop superseded work.</td></tr>
+  <tr><td>Unnecessary work on every render</td><td>A deep recipe comparison (<code>recipe == EditRecipe()</code>) ran on every render; it is replaced with a cached hashed signature.</td></tr>
+  <tr><td>Rotated thumbnail disappearing</td><td>The rotated thumbnail was deleted by the "no edits" fast path; the path no longer removes it.</td></tr>
+</tbody></table>
+
+<h2>6. Comparison at a glance</h2>
+
+<table class="data">
+  <tbody><tr><th>Aspect</th><th>Apple Photos</th><th>Photo Commander</th></tr>
+  <tr><td>Rotate in grid</td><td>Metadata only; thumbnail regenerated once in the background</td><td>Full pipeline re-render per photo, serial on <code>renderQueue</code></td></tr>
+  <tr><td>Grid image source</td><td>Persistent thumbnail database at ~360 px, ~1024 px and a display preview</td><td><code>GridThumbCache</code>, separate from the editor path</td></tr>
+  <tr><td>Editor resolution</td><td>Display-sized proxy (~2000 px); full render on export or save</td><td>Full render on every non-interactive preview</td></tr>
+  <tr><td>GPU/CPU boundary</td><td>GPU-only chain presented by Core Animation; no per-frame readback</td><td>Two <code>createCGImage</code> readbacks per render (180 px preview + histogram)</td></tr>
+  <tr><td>Main thread</td><td>Off the main thread, with generations dropping superseded work</td><td>Off the main thread on a serial queue; generations now in place</td></tr>
+  <tr><td>Histogram</td><td>Not on the render path</td><td>Computed on every render, via <code>areaHistogram</code> and <code>histogramDisplay</code></td></tr>
+</tbody></table>
+
+<div class="callout">
+  <p><b>Recommendation.</b> Make the histogram lazy and remove the 180 px readback first; it is the smallest change with the largest measured effect. Then cache the decoded RAW and draw rotates as a quarter-turn transform.</p>
+</div>
+
+
+</body></html>

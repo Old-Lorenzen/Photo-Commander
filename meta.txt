@@ -1,0 +1,3 @@
+;FFMETADATA1
+title=Min Lydbog
+artist=Forfatter

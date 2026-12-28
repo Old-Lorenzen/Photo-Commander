@@ -1,0 +1,21 @@
+{
+  "" : {
+    "const-values" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/Pano-stich-primary.swiftconstvalues",
+    "dependencies" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/Pano-stich-primary.d",
+    "diagnostics" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/Pano-stich-primary.dia",
+    "emit-module-dependencies" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/Pano-stich-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/Pano-stich-primary-emit-module.dia",
+    "pch" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/Pano-stich-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/Pano-stich-primary.swiftdeps"
+  },
+  "/Users/henrik/ApertureStudio/App/ApertureStudioApp.swift" : {
+    "index-unit-output-path" : "/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/ApertureStudioApp.o",
+    "llvm-bc" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/ApertureStudioApp.bc",
+    "object" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/ApertureStudioApp.o"
+  },
+  "/Users/henrik/ApertureStudio/Shared/StitcherView.swift" : {
+    "index-unit-output-path" : "/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/StitcherView.o",
+    "llvm-bc" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/StitcherView.bc",
+    "object" : "/Users/henrik/ApertureStudio/build/Build/Intermediates.noindex/Pano-stich.build/Release/Pano-stich.build/Objects-normal/arm64/StitcherView.o"
+  }
+}

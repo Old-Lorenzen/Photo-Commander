@@ -1,0 +1,308 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		7A49198B9C27CB85BFA1ED36 /* StitcherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 707E3EBB8E4FF645D91735F4 /* StitcherView.swift */; };
+		9B9B0781F6A9821D1BC58D60 /* ApertureStudioApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22C7C297AD9BA71B2141902A /* ApertureStudioApp.swift */; };
+		E378414E391F3C5BC0CB54AD /* OpenCVWrapper.mm in Sources */ = {isa = PBXBuildFile; fileRef = E54D2A77E0933FD101537B63 /* OpenCVWrapper.mm */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		103D5D5A4424318FC05AE24A /* Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Bridging-Header.h"; sourceTree = "<group>"; };
+		22C7C297AD9BA71B2141902A /* ApertureStudioApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApertureStudioApp.swift; sourceTree = "<group>"; };
+		4B5ED1EAA68E4F86E6A243ED /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		707E3EBB8E4FF645D91735F4 /* StitcherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StitcherView.swift; sourceTree = "<group>"; };
+		9CB2AD7B1B683DDE7070BB44 /* OpenCVWrapper.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = OpenCVWrapper.h; sourceTree = "<group>"; };
+		A9CD28365A79090C299812F3 /* Photo Commander.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Photo Commander.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		E54D2A77E0933FD101537B63 /* OpenCVWrapper.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = OpenCVWrapper.mm; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		11C4B9D4080D51153B3AF4AD /* App */ = {
+			isa = PBXGroup;
+			children = (
+				22C7C297AD9BA71B2141902A /* ApertureStudioApp.swift */,
+				4B5ED1EAA68E4F86E6A243ED /* Info.plist */,
+			);
+			path = App;
+			sourceTree = "<group>";
+		};
+		AF0EBB21EDCF6D850D4F0CB6 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				103D5D5A4424318FC05AE24A /* Bridging-Header.h */,
+				9CB2AD7B1B683DDE7070BB44 /* OpenCVWrapper.h */,
+				E54D2A77E0933FD101537B63 /* OpenCVWrapper.mm */,
+				707E3EBB8E4FF645D91735F4 /* StitcherView.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		CD31A87DAAFEF898EA580BE2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A9CD28365A79090C299812F3 /* Photo Commander.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		EB0DC1BDCED3A1893D4E28C4 = {
+			isa = PBXGroup;
+			children = (
+				11C4B9D4080D51153B3AF4AD /* App */,
+				AF0EBB21EDCF6D850D4F0CB6 /* Shared */,
+				CD31A87DAAFEF898EA580BE2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		8D96D4A7F1345D05C100904C /* Photo Commander */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 01C414E62BEC88862BADD35A /* Build configuration list for PBXNativeTarget "Photo Commander" */;
+			buildPhases = (
+				D4365BAC96A36E22465D4171 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "Photo Commander";
+			packageProductDependencies = (
+			);
+			productName = "Photo Commander";
+			productReference = A9CD28365A79090C299812F3 /* Photo Commander.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BCBE1C0721AD916C8A80BE82 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = 69487DC1CE51F618D08EA426 /* Build configuration list for PBXProject "Photo Commander" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = EB0DC1BDCED3A1893D4E28C4;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = CD31A87DAAFEF898EA580BE2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				8D96D4A7F1345D05C100904C /* Photo Commander */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		D4365BAC96A36E22465D4171 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9B9B0781F6A9821D1BC58D60 /* ApertureStudioApp.swift in Sources */,
+				E378414E391F3C5BC0CB54AD /* OpenCVWrapper.mm in Sources */,
+				7A49198B9C27CB85BFA1ED36 /* StitcherView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		290A535E33D50635373B2839 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				HEADER_SEARCH_PATHS = "$(inherited) /opt/homebrew/opt/opencv/include/opencv5";
+				LIBRARY_SEARCH_PATHS = "$(inherited) /opt/homebrew/opt/opencv/lib";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				OTHER_LDFLAGS = "-L/opt/homebrew/opt/opencv/lib -lopencv_core -lopencv_imgproc -lopencv_stitching -lopencv_features";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OBJC_BRIDGING_HEADER = "Shared/Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		81BFE23EA5CFD2C9DBC44B4F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = App/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.local.ApertureStudio";
+				SDKROOT = macosx;
+			};
+			name = Release;
+		};
+		9659401FEC3CEAB7405B00B4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = App/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "com.local.ApertureStudio";
+				SDKROOT = macosx;
+			};
+			name = Debug;
+		};
+		B072EF3471342ADF1D70D9D7 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				HEADER_SEARCH_PATHS = "$(inherited) /opt/homebrew/opt/opencv/include/opencv5";
+				LIBRARY_SEARCH_PATHS = "$(inherited) /opt/homebrew/opt/opencv/lib";
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				OTHER_LDFLAGS = "-L/opt/homebrew/opt/opencv/lib -lopencv_core -lopencv_imgproc -lopencv_stitching -lopencv_features";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OBJC_BRIDGING_HEADER = "Shared/Bridging-Header.h";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		01C414E62BEC88862BADD35A /* Build configuration list for PBXNativeTarget "Photo Commander" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9659401FEC3CEAB7405B00B4 /* Debug */,
+				81BFE23EA5CFD2C9DBC44B4F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		69487DC1CE51F618D08EA426 /* Build configuration list for PBXProject "Photo Commander" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				290A535E33D50635373B2839 /* Debug */,
+				B072EF3471342ADF1D70D9D7 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = BCBE1C0721AD916C8A80BE82 /* Project object */;
+}
